@@ -127,6 +127,15 @@ fun V2SettingsScreen(
     }
     val savedHashMode by settingsStore.vkHashMode.collectAsStateWithLifecycle(initialValue = SettingsStore.cachedVkHashMode)
     val savedVkAccessToken by settingsStore.vkAccessToken.collectAsStateWithLifecycle(initialValue = SettingsStore.cachedVkAccessToken)
+    val savedVkUserId by settingsStore.vkAccessTokenUserId.collectAsStateWithLifecycle(initialValue = "")
+    val savedVkUserName by settingsStore.vkAccessTokenUserName.collectAsStateWithLifecycle(initialValue = "")
+    androidx.compose.runtime.LaunchedEffect(savedVkAccessToken, savedVkUserName) {
+        if (savedVkAccessToken.isNotBlank() && savedVkUserName.isBlank()) {
+            com.csqtt.client.VkTokenScraper.fetchUserProfile(savedVkAccessToken).onSuccess { (uid, name) ->
+                settingsStore.saveVkAccountProfile(uid, name)
+            }
+        }
+    }
     val autoJsRiskAcknowledged by settingsStore.autoJsRiskAcknowledged.collectAsStateWithLifecycle(initialValue = false)
     val tcpTransportRiskAcknowledged by settingsStore.tcpTransportRiskAcknowledged.collectAsStateWithLifecycle(initialValue = false)
     val turnTransport by settingsStore.turnTransport.collectAsStateWithLifecycle(
@@ -591,16 +600,24 @@ fun V2SettingsScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Text(
-                                        text = "Сбросить VK токен",
-                                        modifier = Modifier.weight(1f),
-                                        style = MaterialTheme.typography.bodyLarge.copy(
-                                            fontFamily = V2BodyFamily,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 16.sp,
-                                        ),
-                                        color = colors.textPrimary,
-                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (savedVkUserName.isNotBlank()) "✓ $savedVkUserName" else "Аккаунт VK подключён",
+                                            style = MaterialTheme.typography.bodyLarge.copy(
+                                                fontFamily = V2BodyFamily,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 16.sp,
+                                            ),
+                                            color = colors.textPrimary,
+                                        )
+                                        if (savedVkUserId.isNotBlank()) {
+                                            Text(
+                                                text = "id$savedVkUserId",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = colors.textMuted,
+                                            )
+                                        }
+                                    }
                                     V2PillButton(
                                         text = "Сбросить",
                                         onClick = { showVkRevokeDialog = true },

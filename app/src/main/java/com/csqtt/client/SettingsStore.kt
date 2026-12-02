@@ -275,6 +275,7 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
         private val VK_ACCOUNT_TOKEN = stringPreferencesKey("vk_account_token")
         private val VK_ACCOUNT_TOKEN_ENCRYPTED = stringPreferencesKey("vk_account_token_encrypted")
         private val VK_ACCOUNT_USER_ID = stringPreferencesKey("vk_account_user_id")
+        private val VK_ACCOUNT_USER_NAME = stringPreferencesKey("vk_account_user_name")
         private val UI_DESIGN = stringPreferencesKey("ui_design")
         private val BATTERY_SAVER_MODE = stringPreferencesKey("battery_saver_mode")
         private val BATTERY_SAVER_PERCENT = intPreferencesKey("battery_saver_percent")
@@ -699,6 +700,10 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
     val vkAccessTokenUserId: Flow<String> = dataStore.data.map { prefs ->
         val profile = prefs[ACTIVE_PROFILE] ?: 0
         if (hasImportedVkToken(prefs, profile)) "" else personalVkAccount(prefs).second
+    }
+    val vkAccessTokenUserName: Flow<String> = dataStore.data.map { prefs ->
+        val profile = prefs[ACTIVE_PROFILE] ?: 0
+        if (hasImportedVkToken(prefs, profile)) "" else prefs[VK_ACCOUNT_USER_NAME].orEmpty()
     }
 
     val isWhitelist: Flow<Boolean> = dataStore.data.map { prefs ->
@@ -2239,9 +2244,21 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
             val profile = prefs[ACTIVE_PROFILE] ?: 0
             prefs.putSecret(VK_ACCOUNT_TOKEN_ENCRYPTED, VK_ACCOUNT_TOKEN, token, 0)
             prefs[VK_ACCOUNT_USER_ID] = userId
+            prefs.remove(VK_ACCOUNT_USER_NAME)
             prefs.remove(getProfileKey(VK_ACCESS_TOKEN_ENCRYPTED, profile))
             prefs.remove(getProfileKey(VK_ACCESS_TOKEN, profile))
             prefs.remove(getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile))
+        }
+    }
+
+    suspend fun saveVkAccountProfile(userId: String, userName: String) {
+        dataStore.edit { prefs ->
+            if (userId.isNotBlank()) {
+                prefs[VK_ACCOUNT_USER_ID] = userId
+            }
+            if (userName.isNotBlank()) {
+                prefs[VK_ACCOUNT_USER_NAME] = userName
+            }
         }
     }
 
@@ -2256,6 +2273,7 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
                 prefs.remove(VK_ACCOUNT_TOKEN_ENCRYPTED)
                 prefs.remove(VK_ACCOUNT_TOKEN)
                 prefs.remove(VK_ACCOUNT_USER_ID)
+                prefs.remove(VK_ACCOUNT_USER_NAME)
                 for (p in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) {
                     if (!prefs[getProfileKey(VK_ACCESS_TOKEN_USER_ID, p)].isNullOrBlank()) {
                         prefs.remove(getProfileKey(VK_ACCESS_TOKEN_ENCRYPTED, p))

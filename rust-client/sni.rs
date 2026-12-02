@@ -267,15 +267,121 @@ pub static TEMPLATE_DOMAINS_SET: LazyLock<HashSet<&'static str>> = LazyLock::new
     set
 });
 
+static DYNAMIC_RUSSIA_DOMAINS_SET: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+static RUSSIA_GEOIP_RANGES: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
+
+fn parse_domains_file_into_set(content: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for line in content.lines() {
+        let trimmed = line.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            set.insert(trimmed);
+        }
+    }
+    set
+}
+
+fn load_dynamic_russia_domains() -> &'static HashSet<String> {
+    DYNAMIC_RUSSIA_DOMAINS_SET.get_or_init(|| {
+        let Ok(path) = std::env::var("CSQTT_RUSSIA_DOMAINS_FILE") else {
+            return HashSet::new();
+        };
+        let Ok(content) = std::fs::read_to_string(path.trim()) else {
+            return HashSet::new();
+        };
+        let set = parse_domains_file_into_set(&content);
+        if !set.is_empty() {
+            crate::log_error!("[МАРШРУТ] Загружена база РФ доменов: {}", set.len());
+        }
+        set
+    })
+}
+
+fn parse_geoip_ranges_str(content: &str) -> Vec<(u32, u32)> {
+    let mut raw: Vec<(u32, u32)> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((ip_str, prefix_str)) = trimmed.split_once('/') else {
+            continue;
+        };
+        let Ok(ip) = ip_str.trim().parse::<Ipv4Addr>() else {
+            continue;
+        };
+        let Ok(prefix) = prefix_str.trim().parse::<u8>() else {
+            continue;
+        };
+        if prefix > 32 {
+            continue;
+        }
+        let mask = if prefix == 0 {
+            0u32
+        } else {
+            !((1u32 << (32 - prefix)) - 1)
+        };
+        let start = u32::from(ip) & mask;
+        let end = start | !mask;
+        raw.push((start, end));
+    }
+    if raw.is_empty() {
+        return raw;
+    }
+    raw.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
+    for (s, e) in raw {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1.saturating_add(1)
+        {
+            if e > last.1 {
+                last.1 = e;
+            }
+            continue;
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+fn load_russia_geoip_ranges() -> &'static Vec<(u32, u32)> {
+    RUSSIA_GEOIP_RANGES.get_or_init(|| {
+        let Ok(path) = std::env::var("CSQTT_RUSSIA_GEOIP_FILE") else {
+            return Vec::new();
+        };
+        let Ok(content) = std::fs::read_to_string(path.trim()) else {
+            return Vec::new();
+        };
+        let ranges = parse_geoip_ranges_str(&content);
+        if !ranges.is_empty() {
+            crate::log_error!("[МАРШРУТ] Загружена база РФ IP-диапазонов: {}", ranges.len());
+        }
+        ranges
+    })
+}
+
+fn is_ip_in_sorted_ranges(ip: &IpAddr, ranges: &[(u32, u32)]) -> bool {
+    let IpAddr::V4(v4) = ip else {
+        return false;
+    };
+    if ranges.is_empty() {
+        return false;
+    }
+    let val = u32::from(*v4);
+    let idx = ranges.partition_point(|&(start, _)| start <= val);
+    idx > 0 && val <= ranges[idx - 1].1
+}
+
 pub fn is_template_domain(sni: &str) -> bool {
     let host = sni.trim_end_matches('.').to_ascii_lowercase();
-    if TEMPLATE_DOMAINS_SET.contains(host.as_str()) {
+    let dynamic = load_dynamic_russia_domains();
+    if TEMPLATE_DOMAINS_SET.contains(host.as_str()) || dynamic.contains(host.as_str()) {
         return true;
     }
     let mut cursor = 0;
     while let Some(pos) = host[cursor..].find('.') {
         let sub = &host[cursor + pos + 1..];
-        if TEMPLATE_DOMAINS_SET.contains(sub) {
+        if TEMPLATE_DOMAINS_SET.contains(sub) || dynamic.contains(sub) {
             return true;
         }
         cursor += pos + 1;
@@ -445,6 +551,14 @@ pub fn evaluate_route(
     }
 
     if ip_routing_enabled && !ip_is_whitelist && ip_rules.iter().any(|r| r.matches(dst_ip)) {
+        return RouteVerdict::Direct;
+    }
+
+    if !domain_is_whitelist
+        && !ip_is_whitelist
+        && (exclude_ru_zones || template_domains)
+        && is_ip_in_sorted_ranges(dst_ip, load_russia_geoip_ranges())
+    {
         return RouteVerdict::Direct;
     }
 
@@ -1570,5 +1684,21 @@ mod tests {
             RouteVerdict::Tunnel,
             "ping.eu IP with None domain must go Tunnel because it matches IP whitelist"
         );
+    }
+
+    #[test]
+    fn test_russia_domains_and_geoip_ranges_parsing() {
+        let domains = parse_domains_file_into_set("# comment\n  Yandex.Ru. \nvk.com\n\nozon.ru\n");
+        assert!(domains.contains("yandex.ru"));
+        assert!(domains.contains("vk.com"));
+        assert!(domains.contains("ozon.ru"));
+        assert_eq!(domains.len(), 3);
+
+        let ranges = parse_geoip_ranges_str("77.88.8.0/24\n77.88.9.0/24\n5.255.255.0/24\n");
+        assert_eq!(ranges.len(), 2);
+        assert!(is_ip_in_sorted_ranges(&"77.88.8.8".parse().unwrap(), &ranges));
+        assert!(is_ip_in_sorted_ranges(&"77.88.9.42".parse().unwrap(), &ranges));
+        assert!(is_ip_in_sorted_ranges(&"5.255.255.70".parse().unwrap(), &ranges));
+        assert!(!is_ip_in_sorted_ranges(&"1.1.1.1".parse().unwrap(), &ranges));
     }
 }

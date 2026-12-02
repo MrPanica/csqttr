@@ -1202,6 +1202,14 @@ object TunnelManager {
         if (params.vkAccessToken.isNotBlank()) {
             pb.environment()["CSQTT_VK_ACCESS_TOKEN"] = params.vkAccessToken
         }
+        val russiaDomainsFile = RussiaRulesManager.domainsFile(context)
+        if (russiaDomainsFile.exists() && russiaDomainsFile.length() > 0L) {
+            pb.environment()["CSQTT_RUSSIA_DOMAINS_FILE"] = russiaDomainsFile.absolutePath
+        }
+        val russiaGeoIpFile = RussiaRulesManager.geoipFile(context)
+        if (russiaGeoIpFile.exists() && russiaGeoIpFile.length() > 0L) {
+            pb.environment()["CSQTT_RUSSIA_GEOIP_FILE"] = russiaGeoIpFile.absolutePath
+        }
 
         val ticket = lifecycleState.reserveProcess(epoch, process == null)
         if (ticket == null) {

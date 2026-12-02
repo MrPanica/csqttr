@@ -59,6 +59,14 @@ fun HappTunnelScreen(settingsStore: SettingsStore, version: String, onSettings: 
     val hashMode by settingsStore.vkHashMode.collectAsStateWithLifecycle("manual")
     val authMode by settingsStore.vkAuthMode.collectAsStateWithLifecycle("vkcalls")
     val token by settingsStore.vkAccessToken.collectAsStateWithLifecycle("")
+    val vkUserName by settingsStore.vkAccessTokenUserName.collectAsStateWithLifecycle("")
+    LaunchedEffect(token, vkUserName) {
+        if (token.isNotBlank() && vkUserName.isBlank()) {
+            com.csqtt.client.VkTokenScraper.fetchUserProfile(token).onSuccess { (uid, name) ->
+                settingsStore.saveVkAccountProfile(uid, name)
+            }
+        }
+    }
     val srtp by settingsStore.srtpMode.collectAsStateWithLifecycle("auto")
     val transport by settingsStore.turnTransport.collectAsStateWithLifecycle("udp")
     val subnet by settingsStore.selectedTurnSubnet.collectAsStateWithLifecycle("")
@@ -149,7 +157,7 @@ fun HappTunnelScreen(settingsStore: SettingsStore, version: String, onSettings: 
                     ) {
                         Text(
                             if (linkTokenActive) "Токен VK из ссылки"
-                            else if (token.isNotBlank()) "VK подключён ✓"
+                            else if (token.isNotBlank()) vkUserName.ifBlank { "VK подключён ✓" }
                             else "Войти в VK",
                             fontSize = 13.sp,
                             maxLines = 1,

@@ -37,8 +37,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.csqtt.client.RussiaRulesManager
 import com.csqtt.client.SettingsStore
 import com.csqtt.client.TunnelManager
+import com.csqtt.client.showRaisedToast
 import com.csqtt.client.ui.legacy.AppItem
 import com.csqtt.client.ui.v2.components.V2Card
 import com.csqtt.client.ui.v2.components.V2Chevron
@@ -118,6 +120,8 @@ fun V2RoutingScreen(
     var isMigrationReady by remember { mutableStateOf(false) }
 
     var showAppsDialog by rememberSaveable { mutableStateOf(false) }
+    var russiaRulesStatus by remember { mutableStateOf(RussiaRulesManager.getStatus(context)) }
+    var russiaRulesProgress by remember { mutableStateOf<String?>(null) }
     var showDomainsDialog by rememberSaveable { mutableStateOf(false) }
     var showIpsDialog by rememberSaveable { mutableStateOf(false) }
     var showRulesTransferDialog by rememberSaveable { mutableStateOf(false) }
@@ -240,6 +244,45 @@ fun V2RoutingScreen(
                         customCount = directDomainsList.count { !templateDomains.contains(it) },
                     ),
                     onClick = { showDomainsDialog = true },
+                )
+                V2RoutingCard(
+                    badge = "RU",
+                    title = "База РФ (russia-v2ray-rules-dat)",
+                    countLabel = russiaRulesProgress ?: if (russiaRulesStatus.installed) {
+                        "${russiaRulesStatus.domainsCount} доменов · ${russiaRulesStatus.cidrCount} подсетей (${russiaRulesStatus.updatedAt})"
+                    } else {
+                        "Не загружена · нажмите для загрузки с GitHub"
+                    },
+                    onClick = {
+                        if (russiaRulesProgress == null) {
+                            scope.launch {
+                                russiaRulesProgress = "Загрузка баз РФ..."
+                                val res = RussiaRulesManager.updateFromGitHub(context) { msg ->
+                                    russiaRulesProgress = msg
+                                }
+                                russiaRulesProgress = null
+                                res.fold(
+                                    onSuccess = { st ->
+                                        russiaRulesStatus = st
+                                        if (!templateDomainsEnabled) {
+                                            settingsStore.saveTemplateDomainsEnabled(true)
+                                        }
+                                        TunnelManager.pushLocalRouting(context)
+                                        context.showRaisedToast(
+                                            "База РФ обновлена: ${st.domainsCount} доменов, ${st.cidrCount} IP-подсетей",
+                                            android.widget.Toast.LENGTH_LONG,
+                                        )
+                                    },
+                                    onFailure = { err ->
+                                        context.showRaisedToast(
+                                            "Ошибка загрузки базы РФ: ${err.message}",
+                                            android.widget.Toast.LENGTH_LONG,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    },
                 )
                 V2Card(
                     onClick = { showRulesTransferDialog = true },
