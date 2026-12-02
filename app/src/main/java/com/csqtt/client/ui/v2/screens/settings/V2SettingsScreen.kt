@@ -130,8 +130,9 @@ fun V2SettingsScreen(
     val savedVkUserId by settingsStore.vkAccessTokenUserId.collectAsStateWithLifecycle(initialValue = "")
     val savedVkUserName by settingsStore.vkAccessTokenUserName.collectAsStateWithLifecycle(initialValue = "")
     androidx.compose.runtime.LaunchedEffect(savedVkAccessToken, savedVkUserName) {
-        if (savedVkAccessToken.isNotBlank() && savedVkUserName.isBlank()) {
-            com.csqtt.client.VkTokenScraper.fetchUserProfile(savedVkAccessToken).onSuccess { profile ->
+        val token = savedVkAccessToken.orEmpty()
+        if (token.isNotBlank() && savedVkUserName.isBlank()) {
+            com.csqtt.client.VkTokenScraper.fetchUserProfile(token).onSuccess { profile ->
                 settingsStore.saveVkAccountProfile(profile.userId, profile.fullName)
             }
         }
