@@ -114,6 +114,7 @@ impl std::error::Error for VkRateLimitError {}
 pub struct VkAuth {
     mode: Arc<str>,
     auto_js: Option<Arc<CredentialBroker>>,
+    access_token: Option<Arc<str>>,
     profile: Profile,
     credentials: Arc<[VkCredentials]>,
     captcha: Arc<CaptchaSolver>,
@@ -143,9 +144,15 @@ impl VkAuth {
         } else {
             "vkcalls"
         };
+        let access_token = std::env::var("CSQTT_VK_ACCESS_TOKEN")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(Arc::<str>::from);
         Self {
             mode: Arc::from(mode),
             auto_js,
+            access_token,
             profile,
             credentials: load_credentials(client_ids).into(),
             captcha,
@@ -191,6 +198,38 @@ impl VkAuth {
                     }
                 }
             };
+        }
+        if self.mode.as_ref() != "auto_js" {
+            if let Some(token) = self.access_token.as_deref() {
+                let mut last_authed_error = None;
+                for attempt in 1..=2 {
+                    match crate::vk_js_calls::join_conversation_by_link_authed(
+                        token,
+                        link,
+                        &self.profile,
+                    )
+                    .await
+                    {
+                        Ok(credentials) => {
+                            crate::log_error!(
+                                "[STREAM {stream_id}] [VK Auth] Вход выполнен через аккаунт VK (попытка {attempt}/2)"
+                            );
+                            return Ok(credentials);
+                        }
+                        Err(error) => {
+                            crate::log_error!(
+                                "[STREAM {stream_id}] [VK Auth] Ошибка входа через аккаунт VK (попытка {attempt}/2): {error:#}"
+                            );
+                            last_authed_error = Some(error);
+                            if attempt < 2 {
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                        }
+                    }
+                }
+                return Err(last_authed_error
+                    .unwrap_or_else(|| anyhow::anyhow!("VK account auth failed")));
+            }
         }
         let now = unix_seconds();
         let rate_lockout = self.rate_limit_lockout_until.load(Ordering::Acquire);
@@ -892,7 +931,7 @@ fn check_fatal_call(response: &Value) -> Result<()> {
 }
 
 fn is_fatal_call_code(code: i64) -> bool {
-    code == 951 || code == 954 || (9000..=9999).contains(&code)
+    code == 951 || code == 954 || code == 960 || (9000..=9999).contains(&code)
 }
 
 fn is_fatal_call_error(code: i64, message: &str) -> bool {

@@ -58,6 +58,67 @@ enum RequestSite {
     Ok,
 }
 
+fn build_vk_js_client(profile: &Profile) -> Result<Client> {
+    Client::builder()
+        .impersonate(profile.impersonate)
+        .impersonate_os(profile.os)
+        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(8))
+        .redirect(primp::redirect::Policy::limited(5))
+        .dns_resolver(crate::dns::global())
+        .build()
+        .context("инициализация браузерного HTTP-клиента")
+}
+
+/// Подключается к существующей ссылке звонка VK от имени авторизованного аккаунта (без анонимного входа).
+pub async fn join_conversation_by_link_authed(
+    access_token: &str,
+    link: &str,
+    profile: &Profile,
+) -> Result<TurnCredentials> {
+    let token = access_token.trim();
+    if token.is_empty() {
+        bail!("VK access token отсутствует");
+    }
+    let join_link = link
+        .trim()
+        .rsplit("join/")
+        .next()
+        .unwrap_or("")
+        .trim_matches('/');
+    if join_link.is_empty() {
+        bail!("Пустая ссылка на звонок VK");
+    }
+    let client = build_vk_js_client(profile)?;
+    let device_id = Uuid::new_v4().to_string();
+    let session = open_account_session(&client, token, &device_id)
+        .await
+        .context("authed session")?;
+    let response = retry(3, || async {
+        let value = post_form(
+            &client,
+            &session.api_url,
+            &[
+                ("joinLink", join_link),
+                ("isVideo", "false"),
+                ("protocolVersion", "5"),
+                ("capabilities", "2F7F"),
+                ("method", "vchat.joinConversationByLink"),
+                ("format", "JSON"),
+                ("application_key", OK_APPLICATION_KEY),
+                ("session_key", session.session_key.as_str()),
+            ],
+            RequestSite::Ok,
+        )
+        .await?;
+        check_api_error(&value)?;
+        Ok(value)
+    })
+    .await
+    .context("vchat.joinConversationByLink")?;
+    parse_turn_credentials(&response)
+}
+
 pub async fn start(
     bootstrap: Bootstrap,
     multiple_devices: bool,
@@ -66,15 +127,7 @@ pub async fn start(
     if bootstrap.token.trim().is_empty() {
         bail!("VK access token отсутствует");
     }
-    let client = Client::builder()
-        .impersonate(profile.impersonate)
-        .impersonate_os(profile.os)
-        .timeout(Duration::from_secs(15))
-        .connect_timeout(Duration::from_secs(8))
-        .redirect(primp::redirect::Policy::limited(5))
-        .dns_resolver(crate::dns::global())
-        .build()
-        .context("инициализация браузерного HTTP-клиента")?;
+    let client = build_vk_js_client(profile)?;
     let access_token = bootstrap.token;
     let device_id = Uuid::new_v4().to_string();
     let creator_session = open_account_session(&client, &access_token, &device_id).await?;

@@ -1199,6 +1199,9 @@ object TunnelManager {
         if (params.connectionPassword.isNotEmpty()) {
             pb.environment()["CSQTT_PASSWORD"] = params.connectionPassword
         }
+        if (params.vkAccessToken.isNotBlank()) {
+            pb.environment()["CSQTT_VK_ACCESS_TOKEN"] = params.vkAccessToken
+        }
 
         val ticket = lifecycleState.reserveProcess(epoch, process == null)
         if (ticket == null) {
