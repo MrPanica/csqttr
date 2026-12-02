@@ -339,6 +339,7 @@ internal class VkAuthSession(
             if (finished) return@launch
             
             val result = VkTokenScraper.scrape(cookieString, userAgent)
+                .recoverCatching { VkTokenScraper.scrapeWebToken(cookieString, userAgent).getOrThrow() }
             
             mainHandler.post {
                 if (finished) return@post

@@ -495,7 +495,9 @@ class TunnelService : Service() {
                     sessionSalt = salt,
                     allowHashRedistribution = restoredHashes?.allowWorkerRedistribution == true,
                     vkHashMode = restoredHashes?.mode ?: CsqttConstants.VkAutoHash.MODE_MANUAL,
-                    vkAccessToken = restoredHashes?.accessToken.orEmpty(),
+                    vkAccessToken = restoredHashes?.accessToken?.takeIf { it.isNotBlank() }
+                        ?: source.vkAccessToken.takeIf { source.tokenFromLink }
+                        ?: store.vkAccessToken.first(),
                     domainRoutingEnabled = store.domainRoutingEnabled.first() ||
                         (!domainWhite && store.templateDomainsEnabled.first()) ||
                         domainList.isNotBlank() ||
@@ -569,6 +571,7 @@ class TunnelService : Service() {
                     result.hashes,
                     result.needsWorkerRedistribution,
                     mode,
+                    token,
                 )
             }
 
@@ -583,7 +586,10 @@ class TunnelService : Service() {
                 )
             }
 
-            else -> ResolvedVkHashes(fallbackHashes, false)
+            else -> {
+                val token = accessTokenOverride ?: store.vkAccessToken.first()
+                ResolvedVkHashes(fallbackHashes, false, mode, token)
+            }
         }
     }
 
@@ -627,7 +633,11 @@ class TunnelService : Service() {
                         accessTokenOverride = source.vkAccessToken.takeIf { source.tokenFromLink },
                         tokenFromLink = source.tokenFromLink,
                     )
-                    else -> ResolvedVkHashes(source.hashes, false)
+                    else -> ResolvedVkHashes(
+                        source.hashes,
+                        false,
+                        accessToken = source.vkAccessToken.takeIf { source.tokenFromLink } ?: store.vkAccessToken.first(),
+                    )
                 } ?: return@launch
                 if (resolved.value.isBlank() && resolved.mode != CsqttConstants.VkAutoHash.MODE_AUTO_JS) {
                     launch(Dispatchers.Main) { TunnelManager.stop() }

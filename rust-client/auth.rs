@@ -217,9 +217,15 @@ impl VkAuth {
                             return Ok(credentials);
                         }
                         Err(error) => {
+                            let err_text = format!("{error:#}");
                             crate::log_error!(
-                                "[STREAM {stream_id}] [VK Auth] Ошибка входа через аккаунт VK (попытка {attempt}/2): {error:#}"
+                                "[STREAM {stream_id}] [VK Auth] Ошибка входа через аккаунт VK (попытка {attempt}/2): {err_text}"
                             );
+                            if err_text.contains("API 5:") || err_text.contains("API 3:") {
+                                return Err(anyhow::anyhow!(
+                                    "Токен VK устарел или не подходит для звонков ({err_text}). Переавторизуйтесь в ВК."
+                                ));
+                            }
                             last_authed_error = Some(error);
                             if attempt < 2 {
                                 tokio::time::sleep(Duration::from_millis(500)).await;

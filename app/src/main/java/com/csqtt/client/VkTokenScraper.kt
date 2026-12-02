@@ -66,6 +66,47 @@ internal object VkTokenScraper {
         }
     }
 
+    suspend fun scrapeWebToken(cookies: String, userAgent: String): Result<VkAuthPayload> = withContext(Dispatchers.IO) {
+        try {
+            val connection = (URL("https://login.vk.ru/?act=web_token").openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                setRequestProperty("Cookie", cookies)
+                setRequestProperty("User-Agent", userAgent)
+                setRequestProperty("Origin", "https://vk.ru")
+                setRequestProperty("Referer", "https://vk.ru/")
+                connectTimeout = 15000
+                readTimeout = 15000
+            }
+            connection.outputStream.use { out ->
+                out.write("version=1&app_id=6287487".toByteArray(Charsets.UTF_8))
+            }
+            val code = connection.responseCode
+            if (code != HttpURLConnection.HTTP_OK) {
+                return@withContext Result.failure(IllegalStateException("HTTP $code from web_token"))
+            }
+            val body = connection.inputStream.bufferedReader().use { it.readText() }
+            val json = org.json.JSONObject(body)
+            val data = json.optJSONObject("data")
+                ?: return@withContext Result.failure(IllegalStateException("web_token: missing data"))
+            val token = data.optString("access_token", "").trim()
+            if (token.isBlank()) {
+                return@withContext Result.failure(IllegalStateException("web_token: empty access_token"))
+            }
+            Result.success(
+                VkAuthPayload(
+                    token = token,
+                    userId = data.optLong("user_id", 0L).takeIf { it > 0L }?.toString().orEmpty(),
+                    expiresIn = data.optLong("expires", 0L)
+                )
+            )
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
     private fun parseFragment(urlStr: String): VkAuthPayload? {
         if (!urlStr.contains("access_token=")) return null
         
