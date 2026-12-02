@@ -62,8 +62,8 @@ fun HappTunnelScreen(settingsStore: SettingsStore, version: String, onSettings: 
     val vkUserName by settingsStore.vkAccessTokenUserName.collectAsStateWithLifecycle("")
     LaunchedEffect(token, vkUserName) {
         if (token.isNotBlank() && vkUserName.isBlank()) {
-            com.csqtt.client.VkTokenScraper.fetchUserProfile(token).onSuccess { (uid, name) ->
-                settingsStore.saveVkAccountProfile(uid, name)
+            com.csqtt.client.VkTokenScraper.fetchUserProfile(token).onSuccess { profile ->
+                settingsStore.saveVkAccountProfile(profile.userId, profile.fullName)
             }
         }
     }

@@ -6,6 +6,11 @@ import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
 import java.net.URL
 
+internal data class VkUserProfile(
+    val userId: String,
+    val fullName: String,
+)
+
 internal object VkTokenScraper {
     suspend fun scrape(cookies: String, userAgent: String): Result<VkAuthPayload> = withContext(Dispatchers.IO) {
         var endpoint = "https://oauth.vk.com/authorize?client_id=7793118&display=mobile&redirect_uri=https%3A%2F%2Foauth.vk.ru%2Fblank.html&response_type=token&scope=1073737727&v=5.199&revoke=1"
@@ -66,7 +71,7 @@ internal object VkTokenScraper {
         }
     }
 
-    suspend fun fetchUserProfile(accessToken: String): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
+    suspend fun fetchUserProfile(accessToken: String): Result<VkUserProfile> = withContext(Dispatchers.IO) {
         val token = accessToken.trim()
         if (token.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("Empty token"))
@@ -104,7 +109,7 @@ internal object VkTokenScraper {
             if (fullName.isBlank() && id.isBlank()) {
                 return@withContext Result.failure(IllegalStateException("users.get: empty profile"))
             }
-            Result.success(id to fullName)
+            Result.success(VkUserProfile(userId = id, fullName = fullName))
         } catch (t: Throwable) {
             Result.failure(t)
         }
@@ -146,50 +151,6 @@ internal object VkTokenScraper {
                     expiresIn = data.optLong("expires", 0L)
                 )
             )
-        } catch (t: Throwable) {
-            Result.failure(t)
-        }
-    }
-
-    suspend fun fetchUserProfile(accessToken: String): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
-        val token = accessToken.trim()
-        if (token.isBlank()) {
-            return@withContext Result.failure(IllegalArgumentException("Empty token"))
-        }
-        try {
-            val connection = (URL("https://api.vk.ru/method/users.get").openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                requestMethod = "POST"
-                doOutput = true
-                setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-                connectTimeout = 10000
-                readTimeout = 10000
-            }
-            val bodyStr = "v=5.199&access_token=${java.net.URLEncoder.encode(token, "UTF-8")}"
-            connection.outputStream.use { out ->
-                out.write(bodyStr.toByteArray(Charsets.UTF_8))
-            }
-            val code = connection.responseCode
-            if (code != HttpURLConnection.HTTP_OK) {
-                return@withContext Result.failure(IllegalStateException("HTTP $code from users.get"))
-            }
-            val body = connection.inputStream.bufferedReader().use { it.readText() }
-            val json = org.json.JSONObject(body)
-            val respArr = json.optJSONArray("response")
-                ?: return@withContext Result.failure(IllegalStateException("users.get: missing response"))
-            if (respArr.length() == 0) {
-                return@withContext Result.failure(IllegalStateException("users.get: empty response"))
-            }
-            val user = respArr.getJSONObject(0)
-            val id = user.optLong("id", 0L).takeIf { it > 0L }?.toString().orEmpty()
-            val fullName = listOf(
-                user.optString("first_name", "").trim(),
-                user.optString("last_name", "").trim(),
-            ).filter { it.isNotEmpty() }.joinToString(" ")
-            if (fullName.isBlank() && id.isBlank()) {
-                return@withContext Result.failure(IllegalStateException("users.get: empty profile"))
-            }
-            Result.success(id to fullName)
         } catch (t: Throwable) {
             Result.failure(t)
         }
