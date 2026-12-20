@@ -27,6 +27,18 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Resolve Gradle plugins
+        run: |
+          for attempt in 1 2 3; do
+            if bash gradlew --no-daemon :app:help; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 10
+          done
+
       - name: Configure Android SDK & NDK
         run: |
           echo "ANDROID_HOME: $ANDROID_HOME"
