@@ -405,7 +405,7 @@ fun V2ConnectionScreen(
             paused = autoPausedForWifi,
             modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 6.dp),
         )
-        com.csqtt.client.ui.WifiDiscoveryBanner(settingsStore)
+        com.csqtt.client.ui.WifiDiscoveryCard(settingsStore, Modifier.padding(bottom = 8.dp))
         HappServerList(settingsStore, activeProfile, tunnelBusy, { creatingProfile = false; editingProfile = it }, Modifier.weight(1f).padding(bottom = 8.dp))
     }
     if(showProfileDialog) androidx.compose.ui.window.Dialog(onDismissRequest = { showProfileDialog = false }) {
