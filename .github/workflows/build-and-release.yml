@@ -104,7 +104,7 @@ jobs:
       - name: Build APKs with Gradle
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon testReleaseUnitTest assembleRelease \
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease \
             -PKEYSTORE_FILE=../release.jks \
             -PKEYSTORE_PASSWORD=csqttpass123 \
             -PKEY_ALIAS=csqtt \
