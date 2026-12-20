@@ -1073,14 +1073,15 @@ object TunnelManager {
             .filter { it.isNotEmpty() }
             .take(CsqttConstants.Tunnel.MAX_VK_HASHES)
 
-        val jsHashMode = params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS
-        val jsAuthMode = params.vkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS
-        val effectiveAuthMode = if (jsAuthMode && !jsHashMode) {
+        val workspaceProvider = params.vkAuthMode == CsqttConstants.VkAuth.MODE_WORKSPACE
+        val jsHashMode = !workspaceProvider && params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS
+        val jsAuthMode = !workspaceProvider && params.vkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS
+        val effectiveAuthMode = if (workspaceProvider || (jsAuthMode && !jsHashMode)) {
             CsqttConstants.VkAuth.MODE_CALLS
         } else {
             params.vkAuthMode
         }
-        if (hashList.isEmpty() && !jsHashMode) {
+        if (hashList.isEmpty() && !jsHashMode && !workspaceProvider) {
             failStartLocked("hash_error", "Ошибка: Хеш не указан")
             return
         }
@@ -1098,7 +1099,7 @@ object TunnelManager {
         val totalWorkers = WorkerCountPolicy.normalizeForHashValues(
             params.workersPerHash,
             hashList,
-            params.allowHashRedistribution || jsHashMode,
+            params.allowHashRedistribution || jsHashMode || workspaceProvider,
         )
         val cmd = mutableListOf(
             binaryPath,
@@ -1107,7 +1108,9 @@ object TunnelManager {
             "-listen", "${CsqttConstants.Network.LOCAL_LISTEN_HOST}:${params.port}",
             "-tun-uds", "csqtt_tun_uds",
         )
-        if (hashList.isNotEmpty()) {
+        if (workspaceProvider) {
+            cmd.addAll(listOf("-provider", "vk_workspace"))
+        } else if (hashList.isNotEmpty()) {
             cmd.add("-vk")
             cmd.add(hashList.joinToString(","))
         }
@@ -1125,6 +1128,7 @@ object TunnelManager {
         cmd.add(params.obfsMode)
         cmd.add("-turn-transport")
         cmd.add(params.turnTransport)
+        cmd.addAll(GoobyPolicy.arguments(params.goobyEnabled, params.turnTransport, params.goobyStrategy))
         cmd.add("-srtp-mode")
         cmd.add(params.srtpMode)
         if (params.customTurnIps.isNotBlank()) {
@@ -1194,6 +1198,7 @@ object TunnelManager {
         pb.directory(context.filesDir)
         pb.redirectErrorStream(true)
         pb.environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
+        pb.environment()["TMPDIR"] = context.cacheDir.absolutePath
         pb.environment()[CsqttConstants.Tunnel.PROCESS_ENV_EVENTS] = "1"
         pb.environment()["RAYON_NUM_THREADS"] = "2"
         if (params.connectionPassword.isNotEmpty()) {
@@ -1333,6 +1338,21 @@ object TunnelManager {
                         if (event != null && handleTunnelEvent(event, identity)) {
                             return@forEachLine
                         }
+                    }
+
+                    // Keep Gooby's dedicated event keys and severity classification.
+                    val goobyLog = GoobyLogParser.parse(lineTrim)
+                    if (goobyLog != null) {
+                        if (goobyLog.isError) lastDiagnostic = goobyLog.message.take(240)
+                        updateProcessLog(
+                            identity,
+                            goobyLog.key,
+                            goobyLog.message,
+                            goobyLog.priority,
+                            goobyLog.isError,
+                            goobyLog.level,
+                        )
+                        return@forEachLine
                     }
 
                     val isCritical = lineTrim.startsWith("CAPTCHA_SOLVE|") ||
@@ -2240,6 +2260,8 @@ data class TunnelParams(
     val clientIds: String = CsqttConstants.Tunnel.DEFAULT_CLIENT_IDS,
     val obfsMode: String = CsqttConstants.Tunnel.DEFAULT_OBFS_MODE,
     val turnTransport: String = CsqttConstants.Tunnel.DEFAULT_TURN_TRANSPORT,
+    val goobyEnabled: Boolean = false,
+    val goobyStrategy: String = GoobyPolicy.DEFAULT_STRATEGY,
     val srtpMode: String = CsqttConstants.SrtpMode.DEFAULT,
     val generationId: Long = 0,
     val sessionSalt: String = "",

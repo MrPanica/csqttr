@@ -69,6 +69,9 @@ fun HappTunnelScreen(settingsStore: SettingsStore, version: String, onSettings: 
     }
     val srtp by settingsStore.srtpMode.collectAsStateWithLifecycle("auto")
     val transport by settingsStore.turnTransport.collectAsStateWithLifecycle("udp")
+    val goobyEnabled by settingsStore.goobyEnabled.collectAsStateWithLifecycle(SettingsStore.cachedGoobyEnabled)
+    val goobyStrategy by settingsStore.goobyStrategy.collectAsStateWithLifecycle(GoobyPolicy.DEFAULT_STRATEGY)
+    val workspace = authMode == CsqttConstants.VkAuth.MODE_WORKSPACE
     val subnet by settingsStore.selectedTurnSubnet.collectAsStateWithLifecycle("")
     val ipLimit by settingsStore.turnSubnetIpLimit.collectAsStateWithLifecycle("ALL")
     val results by settingsStore.vkHashCheckResults.collectAsStateWithLifecycle("{}")
@@ -147,41 +150,61 @@ fun HappTunnelScreen(settingsStore: SettingsStore, version: String, onSettings: 
                 }
                 Spacer(Modifier.height(4.dp))
                 HappField("Пароль туннеля", password, { password = it }, Modifier.fillMaxWidth(), password = true, enabled = loaded && !busy, compact = true)
-                Spacer(Modifier.height(4.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { if (token.isNotBlank()) showVkSession = true else onVkAuthRequested() },
-                        modifier = Modifier.weight(1.1f).height(40.dp),
-                        contentPadding = PaddingValues(horizontal = 4.dp),
-                        enabled = !busy && !linkTokenActive
-                    ) {
-                        Text(
-                            if (linkTokenActive) "Токен VK из ссылки"
-                            else if (token.isNotBlank()) vkUserName.ifBlank { "VK подключён ✓" }
-                            else "Войти в VK",
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                        )
+                if (!workspace) {
+                    Spacer(Modifier.height(4.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { if (token.isNotBlank()) showVkSession = true else onVkAuthRequested() },
+                            modifier = Modifier.weight(1.1f).height(40.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp),
+                            enabled = !busy && !linkTokenActive
+                        ) {
+                            Text(
+                                if (linkTokenActive) "Токен VK из ссылки"
+                                else if (token.isNotBlank()) vkUserName.ifBlank { "VK подключён ✓" }
+                                else "Войти в VK",
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { showHashes = true },
+                            modifier = Modifier.weight(0.9f).height(40.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp),
+                            enabled = !busy
+                        ) {
+                            Text("Настроить хеши", fontSize = 13.sp, maxLines = 1)
+                        }
                     }
-                    OutlinedButton(
-                        onClick = { showHashes = true },
-                        modifier = Modifier.weight(0.9f).height(40.dp),
-                        contentPadding = PaddingValues(horizontal = 4.dp),
-                        enabled = !busy
-                    ) {
-                        Text("Настроить хеши", fontSize = 13.sp, maxLines = 1)
-                    }
+                    if (ownerHashes.isNotEmpty()) Text("Хеши владельца: ${ownerHashes.count { it !in removedOwner }} · свои: ${parts.size}", color = c.accent, fontSize = 12.sp)
+                    if (ownerHashes.isEmpty() && !linkTokenActive) HappChoice("Режим хешей", when(hashMode) { "auto_api" -> "Авто API"; "auto_js" -> "Авто ВК"; else -> "Ручные хеши" }, listOf("Ручные хеши", "Авто API", "Авто ВК"), ::changeHash,
+                        compact = true, tone = if(hashMode == "auto_js") orange else green, enabled = !busy,
+                        help = "Ручные хеши — шесть хешей звонков без входа в VK. Авто API — получение через API VK. Авто ВК — получение через авторизованный аккаунт VK.")
                 }
-                if (ownerHashes.isNotEmpty()) Text("Хеши владельца: ${ownerHashes.count { it !in removedOwner }} · свои: ${parts.size}", color = c.accent, fontSize = 12.sp)
-                if (ownerHashes.isEmpty() && !linkTokenActive) HappChoice("Режим хешей", when(hashMode) { "auto_api" -> "Авто API"; "auto_js" -> "Авто ВК"; else -> "Ручные хеши" }, listOf("Ручные хеши", "Авто API", "Авто ВК"), ::changeHash,
-                    compact = true, tone = if(hashMode == "auto_js") orange else green, enabled = !busy,
-                    help = "Ручные хеши — шесть хешей звонков без входа в VK. Авто API — получение через API VK. Авто ВК — получение через авторизованный аккаунт VK.")
-                HappChoice("Режим кредов", when(authMode) { "auto_js" -> "Авто ВК"; "legacy" -> "Капча"; else -> "Авто" }, if (ownerHashes.isNotEmpty()) listOf("Авто", "Капча") else listOf("Авто", "Капча", "Авто ВК"), { label ->
-                    val mode = when(label) { "Авто ВК" -> "auto_js"; "Капча" -> "legacy"; else -> "vkcalls" }
-                    requestAutoJs(mode) { scope.launch { settingsStore.saveVkAuthMode(mode, forProfile = editingProfile) } }
-                },
-                    compact = true, tone = if(authMode == "vkcalls") green else orange, enabled = !busy, help = "Авто — гостевые TURN-креды VK Calls. Капча — браузерный способ с возможной капчей. Авто ВК — креды авторизованного аккаунта.")
+                HappChoice(
+                    "Режим кредов",
+                    when (authMode) {
+                        "auto_js" -> "Авто ВК"
+                        "legacy" -> "Капча"
+                        CsqttConstants.VkAuth.MODE_WORKSPACE -> "VK Workspace"
+                        else -> "Авто"
+                    },
+                    if (ownerHashes.isNotEmpty()) listOf("Авто", "Капча", "VK Workspace") else listOf("Авто", "Капча", "Авто ВК", "VK Workspace"),
+                    { label ->
+                        val mode = when (label) {
+                            "Авто ВК" -> "auto_js"
+                            "Капча" -> "legacy"
+                            CsqttConstants.VkAuth.MODE_WORKSPACE -> CsqttConstants.VkAuth.MODE_WORKSPACE
+                            else -> "vkcalls"
+                        }
+                        requestAutoJs(mode) { scope.launch { settingsStore.saveVkAuthMode(mode, forProfile = editingProfile) } }
+                    },
+                    compact = true,
+                    tone = if (authMode == "vkcalls" || authMode == CsqttConstants.VkAuth.MODE_WORKSPACE) green else orange,
+                    enabled = !busy,
+                    help = "Авто — гостевые TURN-креды VK Calls. Капча — браузерный способ с возможной капчей. Авто ВК — креды авторизованного аккаунта. VK Workspace — гостевой режим без аккаунта VK и без хешей.",
+                )
                 if (authMode == "legacy") OutlinedButton(
                     onClick = { showCaptcha = true },
                     modifier = Modifier.fillMaxWidth().height(36.dp),
@@ -195,6 +218,30 @@ fun HappTunnelScreen(settingsStore: SettingsStore, version: String, onSettings: 
                     if (shouldConfirmTcpTransport(transport, mode, tcpAcknowledged)) pendingTcp = apply else apply()
                 },
                     compact = true, tone = if(transport == "udp") green else orange, enabled = !busy, help = "UDP — основной транспорт TURN. TCP/TLS — альтернатива, если UDP недоступен.")
+                if (transport == CsqttConstants.Tunnel.TURN_TRANSPORT_TCP_TLS) {
+                    V2SwitchSetting(
+                        title = "Gooby (обход DPI)",
+                        checked = goobyEnabled,
+                        enabled = !busy,
+                        onCheckedChange = { enabled ->
+                            scope.launch { settingsStore.saveGoobyEnabled(enabled, forProfile = editingProfile) }
+                        },
+                    )
+                    if (goobyEnabled) {
+                        HappChoice(
+                            "Стратегия Gooby",
+                            GoobyPolicy.strategyLabel(goobyStrategy),
+                            GoobyPolicy.strategies.map { it.second },
+                            { label ->
+                                val strategy = GoobyPolicy.strategies.first { it.second == label }.first
+                                scope.launch { settingsStore.saveGoobyStrategy(strategy, forProfile = editingProfile) }
+                            },
+                            compact = true,
+                            tone = green,
+                            enabled = !busy,
+                        )
+                    }
+                }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("Потоки", Modifier.weight(1f), fontSize = 13.sp)
                     HappHelp("Потоки", "Число параллельных TURN-потоков. Настройка относится к текущему профилю.")

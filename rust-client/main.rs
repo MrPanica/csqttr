@@ -2,6 +2,7 @@
 #![allow(deprecated)]
 
 mod auth;
+mod teams;
 mod captcha;
 mod captcha_slider;
 mod cpu_task;
@@ -11,6 +12,7 @@ mod dns;
 #[path = "../shared/dtls.rs"]
 pub mod dtls;
 mod events;
+mod gooby;
 mod logging;
 mod namegen;
 mod obfs;
@@ -38,7 +40,7 @@ mod worker;
 mod wrap;
 
 use anyhow::{Context, Result, bail};
-use auth::{VkAuth, VkHashCheck};
+use auth::{VkAuth, VkHashCheck, VkProvider};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use captcha::CaptchaSolver;
 use clap::Parser;
@@ -80,7 +82,7 @@ const MAX_STDIN_LINE_BYTES: usize = 64 * 1024;
 type StdinLine = std::io::Result<String>;
 
 #[derive(Parser)]
-#[command(disable_help_flag = true)]
+#[command(disable_help_flag = true, version)]
 struct Arguments {
     #[arg(long, default_value = "")]
     turn: String,
@@ -92,6 +94,9 @@ struct Arguments {
     listen: String,
     #[arg(long, default_value = "", allow_hyphen_values = true)]
     vk: String,
+    /// TURN provider: vk_calls (join link) or vk_workspace (guest).
+    #[arg(long, default_value = "vk_calls")]
+    provider: String,
     #[arg(long, default_value = "manual")]
     vk_hash_mode: String,
     #[arg(long, default_value = "")]
@@ -112,6 +117,20 @@ struct Arguments {
     obfs: String,
     #[arg(long, default_value = "udp")]
     turn_transport: String,
+    /// Local Gooby SOCKS5 listener; only used with --turn-transport tcp.
+    #[arg(long, conflicts_with = "gooby")]
+    gooby_proxy: Option<gooby::GoobyProxy>,
+    /// Start the bundled Gooby engine for TURN TCP/TLS.
+    #[arg(long)]
+    gooby: bool,
+    /// Optional original Gooby ZIP rules; omitted = TURN/TCP split or TLS base.
+    #[arg(long, requires = "gooby")]
+    gooby_config: Option<std::path::PathBuf>,
+    #[arg(long, requires = "gooby")]
+    gooby_no_disorder: bool,
+    /// Built-in setup strategy; never applied to UDP or direct connections.
+    #[arg(long, requires = "gooby", conflicts_with = "gooby_config")]
+    gooby_strategy: Option<csqtt_gooby::Preset>,
     #[arg(long, default_value = "auto")]
     srtp_mode: String,
     #[arg(long = "gen", default_value_t = 0)]
@@ -219,13 +238,25 @@ fn runtime_worker_threads_with_limit(
 }
 
 async fn run(arguments: Arguments) -> Result<i32> {
+    let turn_transport = TurnTransportMode::parse(&arguments.turn_transport)?;
+    validate_gooby_transport(turn_transport, arguments.gooby_proxy)?;
+    if arguments.gooby && turn_transport == TurnTransportMode::Udp {
+        bail!("[КЛИЕНТ] Встроенный Gooby требует TCP/TLS");
+    }
+    let provider = VkProvider::parse(&arguments.provider)?;
+    let workspace = provider == VkProvider::Workspace;
     if arguments.validate_vk_hashes {
+        if workspace {
+            bail!("[КЛИЕНТ] --validate-vk-hashes доступен только для vk_calls");
+        }
         run_vk_hash_validation(&arguments).await?;
         return Ok(EXIT_NORMAL);
     }
-    let js_hash_mode = arguments.vk_hash_mode == "auto_js";
+    let js_hash_mode = !workspace && arguments.vk_hash_mode == "auto_js";
     let mut vk_auth_mode = arguments.vk_auth_mode.clone();
-    let js_auth_mode = if vk_auth_mode == "auto_js" && !js_hash_mode {
+    let js_auth_mode = if workspace {
+        false
+    } else if vk_auth_mode == "auto_js" && !js_hash_mode {
         crate::log_error!(
             "[КЛИЕНТ] Предупреждение: режим Auto JS неприменим без хешей Auto JS, переключаем на vkcalls"
         );
@@ -234,24 +265,74 @@ async fn run(arguments: Arguments) -> Result<i32> {
     } else {
         vk_auth_mode == "auto_js"
     };
-    if arguments.peer.is_empty() || (!js_hash_mode && arguments.vk.is_empty()) {
-        bail!("[КЛИЕНТ] Нужны -peer и хеши VK");
+    if arguments.peer.is_empty() {
+        bail!("[КЛИЕНТ] Нужен -peer");
+    }
+    if !workspace && !js_hash_mode && arguments.vk.is_empty() {
+        bail!("[КЛИЕНТ] Для vk_calls нужны хеши VK (--vk)");
     }
     let password = std::env::var("CSQTT_PASSWORD").unwrap_or_default();
     if password.is_empty() {
         bail!("[КЛИЕНТ] Нужен пароль в переменной CSQTT_PASSWORD");
     }
+    let embedded_gooby = if arguments.gooby {
+        let preset = arguments.gooby_strategy.unwrap_or_default();
+        let preset_name = if arguments.gooby_config.is_some() {
+            "custom"
+        } else {
+            preset.name()
+        };
+        crate::log_error!(
+            "[GOOBY] Выбрана стратегия: {preset_name}; обработка только при установлении соединения"
+        );
+        let bundle = match &arguments.gooby_config {
+            Some(path) => csqtt_gooby::ConfigBundle::from_zip_path(path)?,
+            None => csqtt_gooby::ConfigBundle::builtin_turn()?.with_preset(preset),
+        };
+        Some(
+            csqtt_gooby::Runtime::start_with_observer(
+                bundle,
+                !arguments.gooby_no_disorder,
+                Some(Arc::new(move |event| {
+                    let message = match event {
+                        csqtt_gooby::StrategyEvent::TurnAllocateSplit => {
+                            "TURN/TCP: разделение Allocate применено (без изменения TTL)"
+                        }
+                        csqtt_gooby::StrategyEvent::TlsClientHelloSplit => {
+                            "TLS: разделение ClientHello применено"
+                        }
+                        csqtt_gooby::StrategyEvent::Passthrough => {
+                            "Начальные данные не подходят для стратегии; переданы без обработки"
+                        }
+                    };
+                    crate::log_error!("[GOOBY] {message}; стратегия={preset_name}");
+                })),
+            )
+            .await
+            .context("запуск встроенного Gooby")?,
+        )
+    } else {
+        None
+    };
+    let gooby_proxy = match &embedded_gooby {
+        Some(runtime) => {
+            crate::log_error!("[КЛИЕНТ] Встроенный Gooby запущен");
+            Some(runtime.address().to_string().parse::<gooby::GoobyProxy>()?)
+        }
+        None => arguments.gooby_proxy,
+    };
     let mut stdin = spawn_stdin_reader();
     let peer = resolve_peer(&arguments.peer).await?;
     let mode = ObfsMode::parse(&arguments.obfs)?;
-    let turn_transport = TurnTransportMode::parse(&arguments.turn_transport)?;
     let srtp_mode = SrtpMode::parse(&arguments.srtp_mode)?;
     let wrap_key = derive_wrap_key(&password)?;
     let client_wrap_key = wrap_key;
     let session_profile = profiles::random_profile(&arguments.fingerprint);
     let mut js_calls = None;
     let mut js_credential_broker = None;
-    let hash_source = if js_hash_mode {
+    let hash_source = if workspace {
+        "vk_teams".to_owned()
+    } else if js_hash_mode {
         let bootstrap = read_vk_js_bootstrap(&mut stdin).await?;
         let started = vk_js_calls::start(bootstrap, js_auth_mode, &session_profile).await?;
         let hashes = started.hashes.join(",");
@@ -285,6 +366,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
         .map(str::to_owned)
         .collect();
     let auth = Arc::new(VkAuth::new(
+        provider,
         &vk_auth_mode,
         session_profile,
         &client_ids,
@@ -368,6 +450,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
         turn_port: (!arguments.port.is_empty()).then(|| Arc::from(arguments.port.as_str())),
         turn_ip_pool,
         turn_transport,
+        gooby_proxy,
         srtp_mode,
         hashes: hashes.into(),
         wrap_key,
@@ -382,6 +465,7 @@ async fn run(arguments: Arguments) -> Result<i32> {
     });
     print_configuration(
         &arguments,
+        provider,
         auth.client_ids(),
         workers,
         groups,
@@ -498,6 +582,16 @@ async fn run(arguments: Arguments) -> Result<i32> {
         }
     }
     let termination = dispatcher.termination();
+    if let Some(runtime) = embedded_gooby {
+        let stats = runtime.stats();
+        crate::log_error!(
+            "[GOOBY] Обработано Allocate: {} | ClientHello: {} | Без обработки: {}",
+            stats.turn_allocate_requests,
+            stats.tls_client_hellos,
+            stats.passthrough_connections
+        );
+        runtime.shutdown().await;
+    }
     shutdown_events.stopped();
     crate::log_error!("[КЛИЕНТ] Все воркеры завершены");
     match termination {
@@ -556,6 +650,18 @@ fn should_leave_js_creator(js_hash_mode: bool, js_auth_mode: bool) -> bool {
     js_hash_mode && js_auth_mode
 }
 
+fn validate_gooby_transport(
+    mode: TurnTransportMode,
+    proxy: Option<gooby::GoobyProxy>,
+) -> Result<()> {
+    if proxy.is_some() && mode == TurnTransportMode::Udp {
+        bail!(
+            "[КЛИЕНТ] --gooby-proxy требует --turn-transport tcp (TCP/TLS); UDP через Gooby не поддерживается"
+        );
+    }
+    Ok(())
+}
+
 fn normalized_arguments() -> Vec<String> {
     std::env::args().map(normalize_cli_argument).collect()
 }
@@ -567,6 +673,7 @@ fn normalize_cli_argument(argument: String) -> String {
         "port",
         "listen",
         "vk",
+        "provider",
         "vk-hash-mode",
         "peer",
         "client-ids",
@@ -575,6 +682,11 @@ fn normalize_cli_argument(argument: String) -> String {
         "fingerprint",
         "obfs",
         "turn-transport",
+        "gooby-proxy",
+        "gooby",
+        "gooby-config",
+        "gooby-no-disorder",
+        "gooby-strategy",
         "srtp-mode",
         "gen",
         "salt",
@@ -836,6 +948,7 @@ fn start_parent_monitor(cancel: CancellationToken) -> tokio::task::JoinHandle<()
 
 fn print_configuration(
     arguments: &Arguments,
+    provider: VkProvider,
     client_ids: String,
     workers: usize,
     groups: usize,
@@ -852,7 +965,12 @@ fn print_configuration(
     };
     crate::log_error!("[КЛИЕНТ] ═══════════════════════════════════════");
     crate::log_error!("[КЛИЕНТ] VK Creds: Client IDs: {client_ids}");
-    crate::log_error!("[КЛИЕНТ] VK Auth: {}", arguments.vk_auth_mode);
+    let auth_mode = if provider == VkProvider::Workspace {
+        provider.as_str()
+    } else {
+        &arguments.vk_auth_mode
+    };
+    crate::log_error!("[КЛИЕНТ] VK Auth: {auth_mode}");
     crate::log_error!("[КЛИЕНТ] TLS: {} fingerprint", arguments.fingerprint);
     crate::log_error!("[КЛИЕНТ] Воркеров: {workers} (групп: {groups}, по {WORKERS_PER_GROUP})");
     crate::log_error!("[КЛИЕНТ] Хешей: {hashes}");
@@ -868,6 +986,9 @@ fn print_configuration(
         arguments.obfs,
     );
     crate::log_error!("[WRAP] WRAP Ключ вычислен ✓");
+    if let Some(proxy) = params.gooby_proxy {
+        crate::log_error!("[КЛИЕНТ] Gooby: {proxy}; SOCKS5 CONNECT, без прямого fallback");
+    }
     crate::log_error!("[КЛИЕНТ] Captcha: {captcha}");
     if arguments.domain_routing {
         crate::log_error!(
@@ -890,6 +1011,56 @@ fn print_configuration(
 #[cfg(test)]
 mod worker_count_tests {
     use super::*;
+
+    #[test]
+    fn gooby_cli_is_opt_in_and_requires_tcp() {
+        let defaults = Arguments::try_parse_from(["client"]).unwrap();
+        assert!(defaults.gooby_proxy.is_none());
+        assert!(!defaults.gooby);
+        assert!(
+            Arguments::try_parse_from(["client", "--gooby", "--gooby-proxy", "127.0.0.1:1080"])
+                .is_err()
+        );
+        assert!(Arguments::try_parse_from(["client", "--gooby-config", "rules.zip"]).is_err());
+        assert!(
+            Arguments::try_parse_from(["client", "--gooby", "--turn-transport", "tcp"])
+                .unwrap()
+                .gooby
+        );
+        assert_eq!(defaults.turn_transport, "udp");
+        assert!(validate_gooby_transport(TurnTransportMode::Udp, None).is_ok());
+        let args = Arguments::try_parse_from(
+            [
+                "client",
+                "-turn-transport",
+                "tcp",
+                "-gooby-proxy",
+                "127.0.0.1:1080",
+            ]
+            .into_iter()
+            .map(|s| normalize_cli_argument(s.to_owned())),
+        )
+        .unwrap();
+        assert!(validate_gooby_transport(TurnTransportMode::TcpTls, args.gooby_proxy).is_ok());
+        assert!(validate_gooby_transport(TurnTransportMode::Udp, args.gooby_proxy).is_err());
+        assert!(Arguments::try_parse_from(["client", "--gooby-proxy", "bad"]).is_err());
+    }
+
+    #[test]
+    fn android_workspace_provider_can_be_selected_without_vk_hashes() {
+        let arguments = Arguments::try_parse_from(
+            ["client", "-provider", "vk_workspace", "-peer", "127.0.0.1:9000"]
+                .into_iter()
+                .map(|value| normalize_cli_argument(value.to_owned())),
+        )
+        .unwrap();
+        assert_eq!(
+            VkProvider::parse(&arguments.provider).unwrap(),
+            VkProvider::Workspace
+        );
+        assert!(arguments.vk.is_empty());
+        assert_eq!(VkProvider::parse("vk_calls").unwrap(), VkProvider::Calls);
+    }
 
     #[test]
     fn every_supported_total_maps_to_complete_allocation_groups() {

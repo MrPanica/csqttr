@@ -17,7 +17,9 @@ internal object ConnectionStartPolicy {
         autoHashMode: Boolean,
         storedTokenPresent: Boolean,
         manualHashCount: Int,
+        workspaceMode: Boolean = false,
     ): Boolean = when {
+        workspaceMode -> true
         linkMode -> linkHashCount > 0 || linkTokenPresent || manualHashCount > 0 ||
             (autoHashMode && storedTokenPresent)
         autoHashMode -> storedTokenPresent

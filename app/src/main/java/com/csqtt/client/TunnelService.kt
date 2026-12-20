@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -60,6 +61,7 @@ private val VK_PROBE_URLS = listOf(
     "https://login.vk.ru/",
     "https://api.vk.com/",
     "https://vk.ru/",
+    "https://u.myteam.vmailru.net/",
 )
 
 private data class ResolvedVkHashes(
@@ -87,6 +89,7 @@ class TunnelService : Service() {
     @Volatile
     private var resourcesReleased = false
     private var foregroundStarted = false
+    private var wifiSsidLocationForegroundStarted = false
     private lateinit var connectivityManager: ConnectivityManager
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var airplaneModeReceiver: BroadcastReceiver? = null
@@ -98,13 +101,19 @@ class TunnelService : Service() {
     private val vkProbeLock = Any()
     private var vkRecoveryJob: Job? = null
     private var autoPauseSettingsJob: Job? = null
+    private var wifiDiscoveryJob: Job? = null
     private var autoPauseWifiWatchJob: Job? = null
     private var domainRoutingSettingsJob: Job? = null
     private val autoPauseMutex = Mutex()
     private val wifiNetworkLock = Any()
     private val physicalWifiNetworks = mutableSetOf<Network>()
+    private val physicalWifiSsids = mutableMapOf<Network, String>()
     @Volatile
     private var autoPauseOnWifiEnabled = false
+    @Volatile
+    private var wifiNetworkListMode = WifiNetworkListMode.WHITELIST
+    @Volatile
+    private var wifiNetworkListSsids: Set<String> = emptySet()
     @Volatile
     private var autoPauseRequested = false
     @Volatile
@@ -128,12 +137,16 @@ class TunnelService : Service() {
         super.onCreate()
         TunnelManager.activeScope = serviceScope
         createNotificationChannel()
+        WifiDiscovery.acquire(this, this)
 
         acquireWakeLock()
         connectivityManager = getSystemService(ConnectivityManager::class.java)
         registerAirplaneModeReceiver()
         registerPhysicalNetworkCallback()
         observeAutoPauseOnWifi()
+        wifiDiscoveryJob = serviceScope.launch {
+            WifiDiscovery.current.collect { requestWifiAutoPauseReconciliation() }
+        }
         observeDomainRoutingSettings()
         observeBatterySaver()
     }
@@ -165,7 +178,10 @@ class TunnelService : Service() {
                 startJob = serviceScope.launch {
                     try {
                         val store = SettingsStore(applicationContext)
-                        autoPauseOnWifiEnabled = store.autoPauseOnWifi.first()
+                        val wifi = store.wifiPreferences.first()
+                        autoPauseOnWifiEnabled = wifi.enabled
+                        wifiNetworkListMode = wifi.mode
+                        wifiNetworkListSsids = wifi.selected
                         TunnelManager.isLoggingEnabled = store.loggingEnabled.first()
                         if (reconcileWifiAutoPause()) {
                             TunnelManager.starting.value = false
@@ -188,6 +204,7 @@ class TunnelService : Service() {
                             .takeIf { intent.getBooleanExtra("vk_token_from_link", false) && it.isNotBlank() }
                         val configuredHashMode = store.vkHashMode.first()
                         val vkAuthMode = when {
+                            requestedVkAuthMode == CsqttConstants.VkAuth.MODE_WORKSPACE -> requestedVkAuthMode
                             hashesFromLink && requestedVkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_CALLS
                             linkAccessToken != null -> {
                                 if (configuredHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS) {
@@ -213,10 +230,10 @@ class TunnelService : Service() {
                             return@launch
                         }
                         if (!isCurrentStart(requestGeneration)) return@launch
-                        val resolvedHashes = if (hashesFromLink && linkAccessToken == null && !accountAutoJs) {
-                            ResolvedVkHashes(intentHashes, false)
-                        } else {
-                            resolveAutoHashes(
+                        val resolvedHashes = when {
+                            vkAuthMode == CsqttConstants.VkAuth.MODE_WORKSPACE -> ResolvedVkHashes("", false)
+                            hashesFromLink && linkAccessToken == null && !accountAutoJs -> ResolvedVkHashes(intentHashes, false)
+                            else -> resolveAutoHashes(
                                 store,
                                 intentHashes,
                                 workersPerHash,
@@ -270,6 +287,8 @@ class TunnelService : Service() {
                             turnTransport = intent.getStringExtra("turn_transport")
                                 ?.takeIf { it == CsqttConstants.Tunnel.TURN_TRANSPORT_TCP_TLS }
                                 ?: CsqttConstants.Tunnel.DEFAULT_TURN_TRANSPORT,
+                            goobyEnabled = intent.getBooleanExtra("gooby_enabled", store.goobyEnabled.first()),
+                            goobyStrategy = GoobyPolicy.normalizeStrategy(intent.getStringExtra("gooby_strategy") ?: store.goobyStrategy.first()),
                             srtpMode = sanitizeSrtpMode(intent.getStringExtra("srtp_mode")),
                             customTurnIps = intent.getStringExtra("custom_turn_ips") ?: "",
                             generationId = genId,
@@ -394,7 +413,10 @@ class TunnelService : Service() {
                     return@launch
                 }
                 autoPauseRequested = true
-                autoPauseOnWifiEnabled = store.autoPauseOnWifi.first()
+                val wifi = store.wifiPreferences.first()
+                autoPauseOnWifiEnabled = wifi.enabled
+                wifiNetworkListMode = wifi.mode
+                wifiNetworkListSsids = wifi.selected
                 TunnelManager.isLoggingEnabled = store.loggingEnabled.first()
                 if (reconcileWifiAutoPause()) return@launch
 
@@ -432,6 +454,7 @@ class TunnelService : Service() {
                 TunnelManager.isLoggingEnabled = store.loggingEnabled.first()
                 val configuredHashMode = store.vkHashMode.first()
                 val vkAuthMode = when {
+                    requestedVkAuthMode == CsqttConstants.VkAuth.MODE_WORKSPACE -> requestedVkAuthMode
                     source.hashesFromLink && requestedVkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_CALLS
                     source.tokenFromLink -> {
                         if (configuredHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS) {
@@ -455,6 +478,7 @@ class TunnelService : Service() {
                 }
                 if (!isCurrentStart(requestGeneration)) return@launch
                 val restoredHashes = when {
+                    vkAuthMode == CsqttConstants.VkAuth.MODE_WORKSPACE -> ResolvedVkHashes("", false)
                     source.hashesFromLink && !source.tokenFromLink && !accountAutoJs -> ResolvedVkHashes(source.hashes, false)
                     else -> resolveAutoHashes(
                         store,
@@ -485,6 +509,8 @@ class TunnelService : Service() {
                     connectionPassword = source.password,
                     obfsMode = store.obfsMode.first(),
                     turnTransport = store.turnTransport.first(),
+                    goobyEnabled = store.goobyEnabled.first(),
+                    goobyStrategy = store.goobyStrategy.first(),
                     srtpMode = sanitizeSrtpMode(store.srtpMode.first()),
                     customTurnIps = store.customTurnIps.first(),
                     vkAuthMode = vkAuthMode,
@@ -520,7 +546,8 @@ class TunnelService : Service() {
                     params.peer.isNotEmpty() &&
                     (
                         params.vkHashes.isNotEmpty() ||
-                            params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS
+                            params.vkHashMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS ||
+                            params.vkAuthMode == CsqttConstants.VkAuth.MODE_WORKSPACE
                     )
                 ) {
                     launch(Dispatchers.Main) {
@@ -721,7 +748,7 @@ class TunnelService : Service() {
     private fun startTunnel(params: TunnelParams) {
         if (isStopping || !serviceJob.isActive) return
         autoPauseRequested = true
-        if (autoPauseOnWifiEnabled && wifiConnectedForAutoPause()) {
+        if (shouldPauseForCurrentWifi()) {
             serviceScope.launch { reconcileWifiAutoPause() }
             return
         }
@@ -746,32 +773,46 @@ class TunnelService : Service() {
     }
 
     private fun registerPhysicalNetworkCallback() {
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                networkLossJob?.cancel()
-                networkLossJob = null
-                requestWifiAutoPauseReconciliation()
+        fun handleAvailable(network: Network) {
+            networkLossJob?.cancel()
+            networkLossJob = null
+            requestWifiAutoPauseReconciliation()
+            rememberPhysicalCandidate(network)
+            if (autoPausedForWifi) return
+            startVkNetworkProbe(network)
+        }
+
+        fun handleCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            updatePhysicalWifiNetwork(network, capabilities)
+            requestWifiAutoPauseReconciliation()
+            if (hasPhysicalInternetCapability(capabilities)) {
                 rememberPhysicalCandidate(network)
                 if (autoPausedForWifi) return
                 startVkNetworkProbe(network)
-            }
-
-            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-                updatePhysicalWifiNetwork(network, capabilities)
-                requestWifiAutoPauseReconciliation()
-                if (hasPhysicalInternetCapability(capabilities)) {
-                    rememberPhysicalCandidate(network)
-                    if (autoPausedForWifi) return
-                    startVkNetworkProbe(network)
-                } else {
-                    forgetPhysicalNetwork(network)
-                }
-            }
-
-            override fun onLost(network: Network) {
-                forgetPhysicalWifiNetwork(network)
-                requestWifiAutoPauseReconciliation()
+            } else {
                 forgetPhysicalNetwork(network)
+            }
+        }
+
+        fun handleLost(network: Network) {
+            forgetPhysicalWifiNetwork(network)
+            requestWifiAutoPauseReconciliation()
+            forgetPhysicalNetwork(network)
+        }
+
+        val callback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            object : ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
+                override fun onAvailable(network: Network) = handleAvailable(network)
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =
+                    handleCapabilitiesChanged(network, capabilities)
+                override fun onLost(network: Network) = handleLost(network)
+            }
+        } else {
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = handleAvailable(network)
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =
+                    handleCapabilitiesChanged(network, capabilities)
+                override fun onLost(network: Network) = handleLost(network)
             }
         }
         networkCallback = callback
@@ -1072,8 +1113,13 @@ class TunnelService : Service() {
     private fun observeAutoPauseOnWifi() {
         autoPauseSettingsJob?.cancel()
         autoPauseSettingsJob = serviceScope.launch {
-            SettingsStore(applicationContext).autoPauseOnWifi.collect { enabled ->
-                autoPauseOnWifiEnabled = enabled
+            SettingsStore(applicationContext).wifiPreferences.collect { wifi ->
+                autoPauseOnWifiEnabled = wifi.enabled
+                wifiNetworkListMode = wifi.mode
+                wifiNetworkListSsids = wifi.selected
+                if (!wifi.enabled && foregroundStarted && wifiSsidLocationForegroundStarted) {
+                    startPersistentForeground(createNotification(currentNotificationText()))
+                }
                 reconcileWifiAutoPause()
             }
         }
@@ -1120,21 +1166,21 @@ class TunnelService : Service() {
             when (
                 wifiAutoPauseAction(
                     enabled = autoPauseOnWifiEnabled,
-                    wifiConnected = wifiConnectedForAutoPause(),
+                    wifiConnected = shouldPauseForCurrentWifi(),
                     desiredRunning = autoPauseRequested,
                     paused = autoPausedForWifi,
                 )
             ) {
                 WifiAutoPauseAction.PAUSE -> enterWifiAutoPause()
                 WifiAutoPauseAction.RESUME -> resumeFromWifiAutoPause()
-                WifiAutoPauseAction.NONE -> Unit
+                WifiAutoPauseAction.NONE -> if (autoPausedForWifi) updateNotification(WifiCopy.paused(currentPauseSsid()))
             }
             autoPausedForWifi
         }
     }
 
     private suspend fun enterWifiAutoPause() {
-        if (!autoPauseRequested || !autoPauseOnWifiEnabled || !wifiConnectedForAutoPause()) return
+        if (!autoPauseRequested || !shouldPauseForCurrentWifi()) return
         autoPausedForWifi = true
         updateJob?.cancel()
         updateJob = null
@@ -1158,7 +1204,7 @@ class TunnelService : Service() {
         if (!completed) return
         releaseWakeLock()
         releaseWifiLock()
-        updateNotification("Ожидание. Автопауза при Wi-Fi")
+        updateNotification(WifiCopy.paused(currentPauseSsid()))
         startWifiAutoPauseWatch()
     }
 
@@ -1204,11 +1250,18 @@ class TunnelService : Service() {
 
     private fun updatePhysicalWifiNetwork(network: Network, capabilities: NetworkCapabilities) {
         val physicalWifi = hasPhysicalWifiCapability(capabilities)
+        val ssid = if (physicalWifi && Build.VERSION.SDK_INT >= 29 && hasWifiSsidAccess(this)) {
+            normalizeWifiSsid((capabilities.transportInfo as? WifiInfo)?.ssid)
+        } else {
+            null
+        }
         synchronized(wifiNetworkLock) {
             if (physicalWifi) {
                 physicalWifiNetworks.add(network)
+                if (ssid != null) physicalWifiSsids[network] = ssid else physicalWifiSsids.remove(network)
             } else {
                 physicalWifiNetworks.remove(network)
+                physicalWifiSsids.remove(network)
             }
         }
     }
@@ -1216,6 +1269,7 @@ class TunnelService : Service() {
     private fun forgetPhysicalWifiNetwork(network: Network) {
         synchronized(wifiNetworkLock) {
             physicalWifiNetworks.remove(network)
+            physicalWifiSsids.remove(network)
         }
     }
 
@@ -1223,6 +1277,36 @@ class TunnelService : Service() {
         return effectiveWifiAutoPauseConnection(
             callbackWifiConnected = hasPhysicalWifiNetwork(),
             defaultPhysicalWifiConnected = defaultPhysicalWifiNetwork(),
+        )
+    }
+
+    private fun ensureWifiSsidForegroundAccess() {
+        if (!autoPauseOnWifiEnabled) return
+        if (wifiSsidLocationForegroundStarted) return
+        if (!foregroundStarted || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !hasWifiSsidAccess(this)) return
+        val notification = createNotification(lastNotificationText ?: currentNotificationText())
+        startPersistentForeground(notification)
+    }
+
+    private fun currentPauseSsid(): String? = if (hasWifiSsidAccess(this)) {
+        currentWifiSsid(applicationContext) ?: synchronized(wifiNetworkLock) { physicalWifiSsids.values.firstOrNull() }
+    } else null
+
+    private fun shouldPauseForCurrentWifi(): Boolean {
+        if (!autoPauseOnWifiEnabled) return false
+        ensureWifiSsidForegroundAccess()
+        val wifiConnected = wifiConnectedForAutoPause()
+        val ssid = if (wifiConnected) {
+            currentPauseSsid()
+        } else {
+            null
+        }
+        return shouldPauseForWifiNetwork(
+            enabled = autoPauseOnWifiEnabled,
+            wifiConnected = wifiConnected,
+            currentSsid = ssid,
+            mode = wifiNetworkListMode,
+            configuredSsids = wifiNetworkListSsids,
         )
     }
 
@@ -1260,6 +1344,7 @@ class TunnelService : Service() {
         return when (mode?.lowercase()) {
             CsqttConstants.VkAuth.MODE_CAPTCHA -> CsqttConstants.VkAuth.MODE_CAPTCHA
             CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
+            CsqttConstants.VkAuth.MODE_WORKSPACE -> CsqttConstants.VkAuth.MODE_WORKSPACE
             else -> CsqttConstants.VkAuth.MODE_CALLS
         }
     }
@@ -1413,6 +1498,7 @@ class TunnelService : Service() {
     }
 
     private fun buildTunnelNotificationText(): String {
+        if (autoPausedForWifi) return WifiCopy.paused(currentPauseSsid())
         val statsText = TunnelManager.stats.value.trim()
         return when {
             statsText.isEmpty() -> "Туннель активен"
@@ -1484,11 +1570,28 @@ class TunnelService : Service() {
 
     private fun startPersistentForeground(notification: Notification) {
         notification.flags = notification.flags or Notification.FLAG_ONGOING_EVENT or Notification.FLAG_NO_CLEAR or Notification.FLAG_FOREGROUND_SERVICE
+        val includeWifiLocation = autoPauseOnWifiEnabled && hasWifiSsidAccess(this)
+        var locationTypeStarted = false
         if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(TUNNEL_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            val serviceTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                (if (includeWifiLocation) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0)
+            val startedWithRequestedTypes = runCatching {
+                startForeground(TUNNEL_NOTIFICATION_ID, notification, serviceTypes)
+            }.isSuccess
+            locationTypeStarted = startedWithRequestedTypes && includeWifiLocation
+            if (!startedWithRequestedTypes) {
+                startForeground(TUNNEL_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && includeWifiLocation) {
+            val startedWithLocation = runCatching {
+                startForeground(TUNNEL_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+            }.isSuccess
+            locationTypeStarted = startedWithLocation
+            if (!startedWithLocation) startForeground(TUNNEL_NOTIFICATION_ID, notification)
         } else {
             startForeground(TUNNEL_NOTIFICATION_ID, notification)
         }
+        wifiSsidLocationForegroundStarted = locationTypeStarted
         foregroundStarted = true
     }
 
@@ -1522,12 +1625,15 @@ class TunnelService : Service() {
     }
 
     override fun onDestroy() {
+        WifiDiscovery.release(this)
         isStopping = true
         startJob?.cancel()
         startJob = null
         startGeneration++
         autoPauseSettingsJob?.cancel()
         autoPauseSettingsJob = null
+        wifiDiscoveryJob?.cancel()
+        wifiDiscoveryJob = null
         domainRoutingSettingsJob?.cancel()
         domainRoutingSettingsJob = null
         batterySaverJob?.cancel()
@@ -1565,6 +1671,7 @@ class TunnelService : Service() {
         physicalNetworks.clear()
         synchronized(wifiNetworkLock) {
             physicalWifiNetworks.clear()
+            physicalWifiSsids.clear()
         }
         TunnelManager.activeScope = TunnelManager.scope
         super.onDestroy()

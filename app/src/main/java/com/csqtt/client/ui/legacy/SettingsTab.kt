@@ -141,6 +141,8 @@ internal fun SettingsTabContent(
     val turnTransport by settingsStore.turnTransport.collectAsStateWithLifecycle(
         initialValue = SettingsStore.cachedTurnTransport ?: CsqttConstants.Tunnel.DEFAULT_TURN_TRANSPORT,
     )
+    val goobyEnabled by settingsStore.goobyEnabled.collectAsStateWithLifecycle(SettingsStore.cachedGoobyEnabled)
+    val goobyStrategy by settingsStore.goobyStrategy.collectAsStateWithLifecycle(com.csqtt.client.GoobyPolicy.DEFAULT_STRATEGY)
     val tcpTransportRiskAcknowledged by settingsStore.tcpTransportRiskAcknowledged.collectAsStateWithLifecycle(
         initialValue = false,
     )
@@ -603,25 +605,27 @@ internal fun SettingsTabContent(
                                 modifier = Modifier.padding(bottom = 12.dp),
                             )
                         }
-                        VkHashModeControls(
-                            hashSettingsLoaded = hashSettingsLoaded,
-                            autoHashMode = autoHashMode,
-                            savedHashMode = effectiveHashMode,
-                            vkTokenActive = effectiveVkTokenActive,
-                            tunnelRunning = tunnelRunning,
-                            filledHashCount = filledHashCount,
-                            hasInputHashErrors = hasInputHashErrors || hashesRequiredError,
-                            hashErrorTexts = hashErrors.filter { !it.contains("короткий") },
-                            onOpenHashes = { showHashesDialog = true },
-                            onTitleInfo = { showHashModeGeneralDialog = true },
-                            onInfo = { mode -> showHashModeDetailDialog = mode },
-                            onSelected = ::requestHashMode,
-                            onLogin = onVkAuthRequested,
-                            onRevokeToken = { showVkRevokeDialog = true },
-                            authorizationRequiredError = hashesRequiredError && autoHashMode,
-                            manualAllowed = !linkTokenActive,
-                            tokenFromLink = linkTokenActive,
-                        )
+                        if (effectiveVkAuthMode != CsqttConstants.VkAuth.MODE_WORKSPACE) {
+                            VkHashModeControls(
+                                hashSettingsLoaded = hashSettingsLoaded,
+                                autoHashMode = autoHashMode,
+                                savedHashMode = effectiveHashMode,
+                                vkTokenActive = effectiveVkTokenActive,
+                                tunnelRunning = tunnelRunning,
+                                filledHashCount = filledHashCount,
+                                hasInputHashErrors = hasInputHashErrors || hashesRequiredError,
+                                hashErrorTexts = hashErrors.filter { !it.contains("короткий") },
+                                onOpenHashes = { showHashesDialog = true },
+                                onTitleInfo = { showHashModeGeneralDialog = true },
+                                onInfo = { mode -> showHashModeDetailDialog = mode },
+                                onSelected = ::requestHashMode,
+                                onLogin = onVkAuthRequested,
+                                onRevokeToken = { showVkRevokeDialog = true },
+                                authorizationRequiredError = hashesRequiredError && autoHashMode,
+                                manualAllowed = !linkTokenActive,
+                                tokenFromLink = linkTokenActive,
+                            )
+                        }
                     }
                 } else {
                     Text(
@@ -730,23 +734,25 @@ internal fun SettingsTabContent(
                         )
                     }
 
-                    VkHashModeControls(
-                        hashSettingsLoaded = hashSettingsLoaded,
-                        autoHashMode = autoHashMode,
-                        savedHashMode = effectiveHashMode,
-                        vkTokenActive = effectiveVkTokenActive,
-                        tunnelRunning = tunnelRunning,
-                        filledHashCount = filledHashCount,
-                        hasInputHashErrors = hasInputHashErrors || hashesRequiredError,
-                        hashErrorTexts = hashErrors.filter { !it.contains("короткий") },
-                        onOpenHashes = { showHashesDialog = true },
-                        onTitleInfo = { showHashModeGeneralDialog = true },
-                        onInfo = { mode -> showHashModeDetailDialog = mode },
-                        onSelected = ::requestHashMode,
-                        onLogin = onVkAuthRequested,
-                        onRevokeToken = { showVkRevokeDialog = true },
-                        authorizationRequiredError = hashesRequiredError && autoHashMode,
-                    )
+                    if (effectiveVkAuthMode != CsqttConstants.VkAuth.MODE_WORKSPACE) {
+                        VkHashModeControls(
+                            hashSettingsLoaded = hashSettingsLoaded,
+                            autoHashMode = autoHashMode,
+                            savedHashMode = effectiveHashMode,
+                            vkTokenActive = effectiveVkTokenActive,
+                            tunnelRunning = tunnelRunning,
+                            filledHashCount = filledHashCount,
+                            hasInputHashErrors = hasInputHashErrors || hashesRequiredError,
+                            hashErrorTexts = hashErrors.filter { !it.contains("короткий") },
+                            onOpenHashes = { showHashesDialog = true },
+                            onTitleInfo = { showHashModeGeneralDialog = true },
+                            onInfo = { mode -> showHashModeDetailDialog = mode },
+                            onSelected = ::requestHashMode,
+                            onLogin = onVkAuthRequested,
+                            onRevokeToken = { showVkRevokeDialog = true },
+                            authorizationRequiredError = hashesRequiredError && autoHashMode,
+                        )
+                    }
                 }
 
 
@@ -757,6 +763,7 @@ internal fun SettingsTabContent(
                         CsqttConstants.VkAuth.MODE_CAPTCHA to "Капча",
                         CsqttConstants.VkAuth.MODE_CALLS to "Авто",
                         CsqttConstants.VkAuth.MODE_AUTO_JS to "Авто ВК",
+                        CsqttConstants.VkAuth.MODE_WORKSPACE to "VK Workspace",
                     ).filterNot { (mode, _) ->
                         participantMode && linkHashes.isNotEmpty() && mode == CsqttConstants.VkAuth.MODE_AUTO_JS
                     },
@@ -765,6 +772,7 @@ internal fun SettingsTabContent(
                         when (mode) {
                             CsqttConstants.VkAuth.MODE_CAPTCHA -> ModeIndicator(progress = 0.30f, color = Color(0xFFE53935))
                             CsqttConstants.VkAuth.MODE_CALLS -> ModeIndicator(progress = 0.78f, color = Color(0xFF43A047))
+                            CsqttConstants.VkAuth.MODE_WORKSPACE -> ModeIndicator(progress = 0.85f, color = Color(0xFF1475FD))
                             CsqttConstants.VkAuth.MODE_AUTO_JS -> ModeIndicator(progress = 1.0f, color = Color(0xFF1475FD))
                             else -> null
                         }
@@ -821,6 +829,30 @@ internal fun SettingsTabContent(
                     onInfo = { transport -> showTurnTransportDetailDialog = transport },
                     onSelected = ::requestTurnTransport,
                 )
+
+                if (turnTransport == CsqttConstants.Tunnel.TURN_TRANSPORT_TCP_TLS) {
+                    com.csqtt.client.ui.legacy.components.CsqttSettingRow(
+                        title = "Gooby (обход DPI)",
+                        checked = goobyEnabled,
+                        enabled = !tunnelRunning,
+                        onCheckedChange = { enabled ->
+                            scope.launch { settingsStore.saveGoobyEnabled(enabled) }
+                        },
+                    )
+                    if (goobyEnabled) {
+                        CompactDropdownSetting(
+                            title = "Стратегия Gooby",
+                            selectedKey = goobyStrategy,
+                            options = com.csqtt.client.GoobyPolicy.strategies,
+                            enabled = !tunnelRunning,
+                            onTitleInfo = null,
+                            onInfo = null,
+                            onSelected = { strategy ->
+                                scope.launch { settingsStore.saveGoobyStrategy(strategy) }
+                            },
+                        )
+                    }
+                }
 
                 TunnelWorkersControl(
                     value = currentWorkers,

@@ -227,8 +227,9 @@ fun V2ConnectionScreen(
     }
     val manualHashes = if (activeManualHashes.isNotEmpty()) activeManualHashes else rawManualHashes
 
+    val workspaceMode = vkAuthMode == CsqttConstants.VkAuth.MODE_WORKSPACE
     val accountAutoJsMode = vkAuthMode == "auto_js"
-    val hashSettingsLoaded = savedHashMode != null && savedVkAccessToken != null
+    val hashSettingsLoaded = workspaceMode || (savedHashMode != null && savedVkAccessToken != null)
     val autoOrInteractive = accountAutoJsMode || (savedHashMode != null && savedHashMode != "manual")
     val hashesReady = savedVkAccessToken?.isNotBlank() == true
     val readyVkCredentials = hashSettingsLoaded && ConnectionStartPolicy.hasReadyVkCredentials(
@@ -238,6 +239,7 @@ fun V2ConnectionScreen(
         autoOrInteractive,
         hashesReady,
         manualHashes.size,
+        workspaceMode = workspaceMode,
     )
     val peerPortValid = serverPeerPort in 1..65535
     val trimmedPeer = peer.trim()
@@ -282,6 +284,8 @@ fun V2ConnectionScreen(
                 putExtra("client_ids", settingsStore.activeClientIds.first())
                 putExtra("obfs_mode", CsqttConstants.Tunnel.DEFAULT_OBFS_MODE)
                 putExtra("turn_transport", settingsStore.turnTransport.first())
+                putExtra("gooby_enabled", settingsStore.goobyEnabled.first())
+                putExtra("gooby_strategy", settingsStore.goobyStrategy.first())
                 putExtra("srtp_mode", settingsStore.srtpMode.first())
                 putExtra("custom_turn_ips", settingsStore.customTurnIps.first())
                 putExtra("generation_id", nextGen)
@@ -395,6 +399,13 @@ fun V2ConnectionScreen(
         }
         val batterySaving by com.csqtt.client.BatterySaver.active.collectAsStateWithLifecycle()
         if (batterySaving && tunnelRunning) Text(com.csqtt.client.BatterySaver.BADGE, color = colors.warning, fontSize = 12.sp, modifier = Modifier.padding(bottom = 8.dp))
+        com.csqtt.client.ui.WifiConnectionStatus(
+            store = settingsStore,
+            running = tunnelRunning,
+            paused = autoPausedForWifi,
+            modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 6.dp),
+        )
+        com.csqtt.client.ui.WifiDiscoveryBanner(settingsStore)
         HappServerList(settingsStore, activeProfile, tunnelBusy, { creatingProfile = false; editingProfile = it }, Modifier.weight(1f).padding(bottom = 8.dp))
     }
     if(showProfileDialog) androidx.compose.ui.window.Dialog(onDismissRequest = { showProfileDialog = false }) {

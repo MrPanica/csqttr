@@ -133,4 +133,20 @@ class ConnectionStartPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun `workspace mode is ready without hashes or vk token`() {
+        assertEquals(
+            true,
+            ConnectionStartPolicy.hasReadyVkCredentials(
+                linkMode = false,
+                linkHashCount = 0,
+                linkTokenPresent = false,
+                autoHashMode = false,
+                storedTokenPresent = false,
+                manualHashCount = 0,
+                workspaceMode = true,
+            ),
+        )
+    }
 }

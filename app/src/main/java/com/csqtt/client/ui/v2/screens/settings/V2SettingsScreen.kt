@@ -142,6 +142,9 @@ fun V2SettingsScreen(
     val turnTransport by settingsStore.turnTransport.collectAsStateWithLifecycle(
         initialValue = SettingsStore.cachedTurnTransport ?: CsqttConstants.Tunnel.DEFAULT_TURN_TRANSPORT,
     )
+    val goobyEnabled by settingsStore.goobyEnabled.collectAsStateWithLifecycle(SettingsStore.cachedGoobyEnabled)
+    val goobyStrategy by settingsStore.goobyStrategy.collectAsStateWithLifecycle(com.csqtt.client.GoobyPolicy.DEFAULT_STRATEGY)
+    val wifiPrefs by settingsStore.wifiPreferences.collectAsStateWithLifecycle(com.csqtt.client.WifiPreferences())
     val srtpMode by settingsStore.srtpMode.collectAsStateWithLifecycle(
         initialValue = SettingsStore.cachedSrtpMode ?: CsqttConstants.SrtpMode.DEFAULT,
     )
@@ -181,6 +184,7 @@ fun V2SettingsScreen(
     var showTurnTransportGeneralDialog by rememberSaveable { mutableStateOf(false) }
     var showTurnTransportDetailDialog by rememberSaveable { mutableStateOf<String?>(null) }
     var showAutoPauseInfoDialog by rememberSaveable { mutableStateOf(false) }
+    var showWifiNetworkListDialog by rememberSaveable { mutableStateOf(false) }
     var showBatterySaverInfoDialog by rememberSaveable { mutableStateOf(false) }
     val batterySaverMode by settingsStore.batterySaverMode.collectAsStateWithLifecycle(
         initialValue = com.csqtt.client.BatterySaver.DEFAULT_MODE,
@@ -242,6 +246,7 @@ fun V2SettingsScreen(
     } else {
         vkAuthMode
     }
+    val workspace = effectiveVkAuthMode == CsqttConstants.VkAuth.MODE_WORKSPACE
     val accountAutoJsMode = effectiveVkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS
     val autoHashMode = accountAutoJsMode || (
         effectiveHashMode != null && effectiveHashMode != CsqttConstants.VkAutoHash.MODE_MANUAL
@@ -254,9 +259,9 @@ fun V2SettingsScreen(
         listOf("Ручной", "Авто API", "Авто ВК")
     }
     val workModeOptions = if (participantMode && linkHashes.isNotEmpty()) {
-        listOf("Капча", "Авто")
+        listOf("Капча", "Авто", "VK Workspace")
     } else {
-        listOf("Капча", "Авто", "Авто ВК")
+        listOf("Капча", "Авто", "Авто ВК", "VK Workspace")
     }
 
     fun hashModeKey(label: String): String = when (label) {
@@ -272,12 +277,14 @@ fun V2SettingsScreen(
     }
 
     fun workModeKey(label: String): String = when (label) {
+        "VK Workspace" -> CsqttConstants.VkAuth.MODE_WORKSPACE
         "Авто" -> CsqttConstants.VkAuth.MODE_CALLS
         "Авто ВК" -> CsqttConstants.VkAuth.MODE_AUTO_JS
         else -> CsqttConstants.VkAuth.MODE_CAPTCHA
     }
 
     fun workModeLabel(mode: String): String = when (mode) {
+        CsqttConstants.VkAuth.MODE_WORKSPACE -> "VK Workspace"
         CsqttConstants.VkAuth.MODE_CALLS -> "Авто"
         CsqttConstants.VkAuth.MODE_AUTO_JS -> "Авто ВК"
         else -> "Капча"
@@ -442,7 +449,7 @@ fun V2SettingsScreen(
                 )
             }
             // Режим хешей + под-действие (соединять только для ручных хешей)
-            if (hashSettingsLoaded && (!participantMode || linkHashes.isEmpty())) {
+            if (!workspace && hashSettingsLoaded && (!participantMode || linkHashes.isEmpty())) {
                 val showHashSubAction = !participantMode || !linkTokenActive
                 val joinWithManualHashes = !autoHashMode && showHashSubAction
 
@@ -721,6 +728,29 @@ fun V2SettingsScreen(
                 onSelected = { label -> requestTurnTransport(transportKey(label)) },
             )
 
+            if (turnTransport == CsqttConstants.Tunnel.TURN_TRANSPORT_TCP_TLS) {
+                V2SwitchSetting(
+                    title = "Gooby (обход DPI)",
+                    checked = goobyEnabled,
+                    enabled = !tunnelRunning,
+                    onCheckedChange = { enabled ->
+                        scope.launch { settingsStore.saveGoobyEnabled(enabled) }
+                    },
+                )
+                if (goobyEnabled) {
+                    V2DropdownSetting(
+                        title = "Стратегия Gooby",
+                        value = com.csqtt.client.GoobyPolicy.strategyLabel(goobyStrategy),
+                        options = com.csqtt.client.GoobyPolicy.strategies.map { it.second },
+                        enabled = !tunnelRunning,
+                        onSelected = { label ->
+                            val strategy = com.csqtt.client.GoobyPolicy.strategies.first { it.second == label }.first
+                            scope.launch { settingsStore.saveGoobyStrategy(strategy) }
+                        },
+                    )
+                }
+            }
+
             if (effectiveVkAuthMode == CsqttConstants.VkAuth.MODE_CAPTCHA) {
                 V2SwitchSetting(
                     title = if (autoCaptchaEnabled) "Авто капча" else "Ручная капча",
@@ -806,6 +836,12 @@ fun V2SettingsScreen(
                     scope.launch { settingsStore.saveAutoPauseOnWifi(checked) }
                 },
                 onInfoClick = { showAutoPauseInfoDialog = true },
+            )
+
+            V2ActionSetting(
+                title = "Сети Wi-Fi (автопауза)",
+                action = if (wifiPrefs.enabled) wifiPrefs.mode.title else "Настроить",
+                onAction = { showWifiNetworkListDialog = true },
             )
 
             val saverModes = com.csqtt.client.BatterySaver.MODES
@@ -1006,6 +1042,12 @@ fun V2SettingsScreen(
 
     if (showAutoPauseInfoDialog) {
         V2WifiAutoPauseInfoDialog(onDismiss = { showAutoPauseInfoDialog = false })
+    }
+    if (showWifiNetworkListDialog) {
+        com.csqtt.client.ui.v2.dialogs.V2WifiNetworkListDialog(
+            settingsStore = settingsStore,
+            onDismiss = { showWifiNetworkListDialog = false },
+        )
     }
     if (showExtraWorkersInfoDialog) {
         V2ExtraWorkersInfoDialog(onDismiss = { showExtraWorkersInfoDialog = false })

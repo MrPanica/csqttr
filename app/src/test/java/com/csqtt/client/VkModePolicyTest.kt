@@ -112,4 +112,21 @@ class VkModePolicyTest {
             ),
         )
     }
+
+    @Test
+    fun workspaceWorkModeStaysActiveWithoutSwitchingBackToCalls() {
+        val selection = normalizeVkModeSelection(
+            requestedAuthMode = CsqttConstants.VkAuth.MODE_WORKSPACE,
+            requestedHashMode = CsqttConstants.VkAutoHash.MODE_MANUAL,
+            hasVkToken = false,
+        )
+        assertEquals(CsqttConstants.VkAuth.MODE_WORKSPACE, selection.authMode)
+        assertEquals(
+            CsqttConstants.VkAuth.MODE_WORKSPACE,
+            vkAuthModeForHashMode(
+                CsqttConstants.VkAutoHash.MODE_AUTO_API,
+                CsqttConstants.VkAuth.MODE_WORKSPACE,
+            ),
+        )
+    }
 }

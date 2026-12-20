@@ -49,6 +49,7 @@ object CsqttConstants {
         const val MODE_CALLS = "vkcalls"
         const val MODE_CAPTCHA = "legacy"
         const val MODE_AUTO_JS = "auto_js"
+        const val MODE_WORKSPACE = "workspace"
     }
 
     object SrtpMode {

@@ -892,20 +892,14 @@ impl DirectRelay {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
             ];
             let mut resp_buf = [0u8; 4096];
-            let mut resp_len = 0;
-
-            for &upstream in &upstreams {
-                if socket.send_to(&query_payload, upstream).await.is_ok()
-                    && let Ok(Ok((n, _))) = tokio::time::timeout(
-                        Duration::from_millis(600),
-                        socket.recv_from(&mut resp_buf),
-                    )
-                    .await
-                {
-                    resp_len = n;
-                    break;
-                }
-            }
+            let resp_len = relay_dns_query(
+                &socket,
+                &query_payload,
+                &upstreams,
+                Duration::from_millis(600),
+                &mut resp_buf,
+            )
+            .await;
 
             if resp_len == 0 {
                 return;
@@ -938,6 +932,47 @@ impl DirectRelay {
             }
         });
     }
+}
+
+async fn relay_dns_query(
+    socket: &tokio::net::UdpSocket,
+    query_payload: &[u8],
+    upstreams: &[SocketAddr],
+    per_upstream_timeout: Duration,
+    resp_buf: &mut [u8],
+) -> usize {
+    if query_payload.len() < 2 {
+        return 0;
+    }
+    let expected_txid = [query_payload[0], query_payload[1]];
+
+    for &upstream in upstreams {
+        if socket.send_to(query_payload, upstream).await.is_err() {
+            continue;
+        }
+        let deadline = tokio::time::Instant::now() + per_upstream_timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, socket.recv_from(resp_buf)).await {
+                Ok(Ok((n, src))) => {
+                    if src == upstream
+                        && n >= 2
+                        && resp_buf[0] == expected_txid[0]
+                        && resp_buf[1] == expected_txid[1]
+                    {
+                        return n;
+                    }
+                    // Ignore spoofed packets (wrong sender IP/port or mismatched TXID)
+                    // and keep waiting within the remaining timeout window.
+                }
+                _ => break,
+            }
+        }
+    }
+    0
 }
 
 pub fn craft_tcp_packet_into(
@@ -1518,5 +1553,65 @@ mod tests {
 
         let loaded = direct_ips.load();
         assert!(loaded.contains(&dynamic_ip));
+    }
+
+    #[tokio::test]
+    async fn test_dns_relay_rejects_spoofed_sender_and_mismatched_txid() {
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+
+        let real_upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let real_addr = real_upstream.local_addr().unwrap();
+
+        let spoofer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let query = vec![0xab, 0xcd, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        let mut spoofed_same_txid = query.clone();
+        spoofed_same_txid[2] = 0x81; // spoofed response from wrong sender
+        let mut wrong_txid_from_upstream = query.clone();
+        wrong_txid_from_upstream[0] = 0x11;
+        wrong_txid_from_upstream[1] = 0x22;
+        wrong_txid_from_upstream[2] = 0x81;
+        let mut valid_response = query.clone();
+        valid_response[2] = 0x81;
+        valid_response.extend_from_slice(&[0xaa, 0xbb]);
+
+        let server_valid_response = valid_response.clone();
+        let server_task = tokio::spawn(async move {
+            let mut req = [0u8; 128];
+            let (n, src) = real_upstream.recv_from(&mut req).await.unwrap();
+            assert_eq!(src, client_addr);
+            assert_eq!(n, 12);
+
+            // 1) Spoofer sends packet with matching TXID from different port
+            spoofer
+                .send_to(&spoofed_same_txid, client_addr)
+                .await
+                .unwrap();
+            // 2) Real upstream first gets a packet with mismatched TXID
+            real_upstream
+                .send_to(&wrong_txid_from_upstream, client_addr)
+                .await
+                .unwrap();
+            // 3) Real upstream sends legitimate response with matching TXID
+            real_upstream
+                .send_to(&server_valid_response, client_addr)
+                .await
+                .unwrap();
+        });
+
+        let mut resp_buf = [0u8; 512];
+        let len = relay_dns_query(
+            &client,
+            &query,
+            &[real_addr],
+            Duration::from_millis(800),
+            &mut resp_buf,
+        )
+        .await;
+        server_task.await.unwrap();
+
+        assert_eq!(len, valid_response.len());
+        assert_eq!(&resp_buf[..len], valid_response.as_slice());
     }
 }

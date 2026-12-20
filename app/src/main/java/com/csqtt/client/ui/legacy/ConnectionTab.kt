@@ -90,6 +90,8 @@ internal fun ConnectionTab(
     val workersPerHash by settingsStore.workersPerHash.collectAsStateWithLifecycle(initialValue = 18)
     val sni by settingsStore.sni.collectAsStateWithLifecycle(initialValue = "")
     val turnTransport by settingsStore.turnTransport.collectAsStateWithLifecycle(initialValue = CsqttConstants.Tunnel.DEFAULT_TURN_TRANSPORT)
+    val goobyEnabled by settingsStore.goobyEnabled.collectAsStateWithLifecycle(SettingsStore.cachedGoobyEnabled)
+    val goobyStrategy by settingsStore.goobyStrategy.collectAsStateWithLifecycle(com.csqtt.client.GoobyPolicy.DEFAULT_STRATEGY)
     val srtpMode by settingsStore.srtpMode.collectAsStateWithLifecycle(initialValue = SettingsStore.cachedSrtpMode ?: CsqttConstants.SrtpMode.DEFAULT)
     val customTurnIps by settingsStore.customTurnIps.collectAsStateWithLifecycle(initialValue = "")
     val manualPortsEnabled by settingsStore.manualPortsEnabled.collectAsStateWithLifecycle(initialValue = false)
@@ -124,8 +126,9 @@ internal fun ConnectionTab(
         )
     }
     val manualHashes = if (activeManualHashes.isNotEmpty()) activeManualHashes else rawManualHashes
+    val workspaceMode = vkAuthMode == CsqttConstants.VkAuth.MODE_WORKSPACE
     val accountAutoJsMode = vkAuthMode == CsqttConstants.VkAuth.MODE_AUTO_JS
-    val hashSettingsLoaded = savedHashMode != null && savedVkAccessToken != null
+    val hashSettingsLoaded = workspaceMode || (savedHashMode != null && savedVkAccessToken != null)
     val autoHashMode = accountAutoJsMode || (
         savedHashMode != null && savedHashMode != CsqttConstants.VkAutoHash.MODE_MANUAL
     )
@@ -137,6 +140,7 @@ internal fun ConnectionTab(
         autoHashMode = autoHashMode,
         storedTokenPresent = vkTokenActive,
         manualHashCount = manualHashes.size,
+        workspaceMode = workspaceMode,
     )
     val peerPortValid = !manualPortsEnabled || serverPeerPort in 1..65535
     val trimmedPeer = peer.trim()
@@ -171,6 +175,8 @@ internal fun ConnectionTab(
             putExtra("client_ids", activeClientIds)
             putExtra("obfs_mode", CsqttConstants.Tunnel.DEFAULT_OBFS_MODE)
             putExtra("turn_transport", turnTransport)
+            putExtra("gooby_enabled", goobyEnabled)
+            putExtra("gooby_strategy", goobyStrategy)
             putExtra("srtp_mode", srtpMode)
             putExtra("custom_turn_ips", customTurnIps)
             putExtra("generation_id", generationId)
@@ -274,6 +280,12 @@ internal fun ConnectionTab(
                 cooldownActive = cooldownActive,
                 configurationValid = isValid,
                 onToggleTunnel = { toggleTunnel() },
+            )
+            com.csqtt.client.ui.WifiConnectionStatus(
+                store = settingsStore,
+                running = tunnelRunning,
+                paused = autoPausedForWifi,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp),
             )
         }
     }

@@ -26,7 +26,7 @@ fun HappSettingsScreen(
     val scope = rememberCoroutineScope()
     val owner by settingsStore.uiOwnerMode.collectAsStateWithLifecycle(false)
     val extra by settingsStore.extraWorkers.collectAsStateWithLifecycle(false)
-    val wifi by settingsStore.autoPauseOnWifi.collectAsStateWithLifecycle(false)
+    val wifiPrefs by settingsStore.wifiPreferences.collectAsStateWithLifecycle(com.csqtt.client.WifiPreferences())
     val logs by settingsStore.loggingEnabled.collectAsStateWithLifecycle(true)
     val showLogs by settingsStore.participantShowLogs.collectAsStateWithLifecycle(false)
     val profile by settingsStore.activeProfile.collectAsStateWithLifecycle(0)
@@ -39,6 +39,7 @@ fun HappSettingsScreen(
     val batteryPercent by settingsStore.batterySaverPercent.collectAsStateWithLifecycle(BatterySaver.DEFAULT_PERCENT)
     var transfer by remember { mutableStateOf(false) }
     var logsHelp by remember { mutableStateOf(false) }
+    var showWifiDialog by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         V2TopBar(title = "Настройки", onBack = onBack)
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -62,7 +63,12 @@ fun HappSettingsScreen(
             }
             V2Card(contentPadding = PaddingValues(12.dp)) {
                 if (authMode != "auto_js") V2SwitchSetting("Экстра потоки", extra, { scope.launch { settingsStore.saveExtraWorkers(it, forProfile = profile) } }, enabled = !running)
-                V2SwitchSetting("Автопауза Wi-Fi", wifi, { scope.launch { settingsStore.saveAutoPauseOnWifi(it) } })
+                V2SwitchSetting("Автопауза Wi-Fi", wifiPrefs.enabled, { scope.launch { settingsStore.saveAutoPauseOnWifi(it) } })
+                HappActionRow(
+                    title = "Сети Wi-Fi (автопауза)",
+                    detail = if (wifiPrefs.enabled) wifiPrefs.mode.title else "Выкл",
+                    onClick = { showWifiDialog = true },
+                )
                 V2SwitchSetting("Ведение логов", logs, { value ->
                     com.csqtt.client.TunnelManager.isLoggingEnabled = value
                     scope.launch { settingsStore.saveLoggingEnabled(value) }
@@ -92,6 +98,7 @@ fun HappSettingsScreen(
         }
     }
     if (transfer) V2ImportExportDialog(settingsStore, { transfer = false })
+    if (showWifiDialog) com.csqtt.client.ui.v2.dialogs.V2WifiNetworkListDialog(settingsStore) { showWifiDialog = false }
     if (logsHelp) AlertDialog(onDismissRequest = { logsHelp = false },
         title = { Text("Вкладка «Логи»") },
         text = { Text("У участника вкладку можно скрыть. Настройка сохраняется для текущего профиля и действует в обоих дизайнах. Запись событий отдельно управляется переключателем «Ведение логов».") },

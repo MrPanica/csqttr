@@ -115,6 +115,8 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         activeActivities++
+        WifiDiscovery.setForeground(true)
+        WifiDiscovery.acquire(this, this)
         renderUi = true
         ManlCaptchaWebViewManager.checkAndShowPendingCaptcha(this)
     }
@@ -122,7 +124,14 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         renderUi = false
         activeActivities = (activeActivities - 1).coerceAtLeast(0)
+        WifiDiscovery.release(this)
+        WifiDiscovery.setForeground(isForeground)
         super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        WifiDiscovery.refresh()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -130,6 +139,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(if (discardStaleUiState) null else savedInstanceState)
 
         importCsqttLink(intent)
+        if (intent?.action == WifiDiscoveryNotification.OPEN) WifiDiscovery.openHome.value = true
 
         TunnelManager.initObservers(this)
 
@@ -255,6 +265,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         importCsqttLink(intent)
+        if (intent.action == WifiDiscoveryNotification.OPEN) WifiDiscovery.openHome.value = true
     }
 
     private fun importCsqttLink(intent: Intent?) {
@@ -387,6 +398,13 @@ fun MainScreen(
     val infoActionsExpanded by settingsStore.infoActionsExpanded.collectAsStateWithLifecycle(initialValue = false)
     val infoProjectExpanded by settingsStore.infoProjectExpanded.collectAsStateWithLifecycle(initialValue = false)
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    val openWifiHome by WifiDiscovery.openHome.collectAsStateWithLifecycle()
+    LaunchedEffect(openWifiHome) {
+        if (openWifiHome) {
+            selectedTab = 0
+            WifiDiscovery.openHome.value = false
+        }
+    }
     var tunnelValidationRequest by rememberSaveable { mutableIntStateOf(0) }
     val dragTargetIndex = remember { mutableIntStateOf(-1) }
     val dragProgress = remember { mutableFloatStateOf(0f) }

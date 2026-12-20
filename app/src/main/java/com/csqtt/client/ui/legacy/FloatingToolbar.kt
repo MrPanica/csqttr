@@ -82,6 +82,7 @@ fun FloatingToolbar(
     var showSupportDeveloperDialog by rememberSaveable { mutableStateOf(false) }
     var showImportExportDialog by rememberSaveable { mutableStateOf(false) }
     var showAutoPauseInfo by rememberSaveable { mutableStateOf(false) }
+    var showWifiNetworkListDialog by rememberSaveable { mutableStateOf(false) }
     var showBatterySaverInfo by rememberSaveable { mutableStateOf(false) }
     val batterySaverMode by settingsStore.batterySaverMode.collectAsStateWithLifecycle(
         initialValue = BatterySaver.DEFAULT_MODE,
@@ -345,6 +346,32 @@ fun FloatingToolbar(
                         infoContentDescription = "Как работает автопауза при Wi-Fi",
                     )
 
+                    OutlinedButton(
+                        onClick = { showWifiNetworkListDialog = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(CsqttSizes.ControlHeight),
+                        shape = CsqttShapes.Pill,
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color.Transparent,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                        ),
+                        border = BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                        ),
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                    ) {
+                        Text(
+                            text = "Сети Wi-Fi (автопауза)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
                     CompactDropdownSetting(
                         title = BatterySaver.TITLE,
                         selectedKey = batterySaverMode,
@@ -416,6 +443,13 @@ fun FloatingToolbar(
 
     if (showAutoPauseInfo) {
         WifiAutoPauseInfoDialog(onDismiss = { showAutoPauseInfo = false })
+    }
+
+    if (showWifiNetworkListDialog) {
+        WifiNetworkListDialog(
+            settingsStore = settingsStore,
+            onDismiss = { showWifiNetworkListDialog = false },
+        )
     }
 
     if (showTurnSubnetsDialog) {
