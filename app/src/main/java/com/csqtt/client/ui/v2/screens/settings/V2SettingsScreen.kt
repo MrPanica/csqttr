@@ -982,6 +982,7 @@ fun V2SettingsScreen(
             },
             onRevokeToken = {
                 showVkRevokeDialog = false
+                com.csqtt.client.VkAuthWebViewManager.clearVkSessionCookies()
                 scope.launch { settingsStore.clearVkAccessToken() }
             },
         )

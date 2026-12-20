@@ -277,6 +277,7 @@ class TunnelService : Service() {
                             allowHashRedistribution = resolvedHashes.allowWorkerRedistribution,
                             vkHashMode = resolvedHashes.mode,
                             vkAccessToken = resolvedHashes.accessToken,
+                            vkTokenFromLink = linkAccessToken != null,
                             domainRoutingEnabled = effectiveDomainEnabled,
                             domainIsWhitelist = domainWhite,
                             excludeRuZones = if (domainWhite) false else store.excludeRuZonesEnabled.first(),
@@ -496,8 +497,13 @@ class TunnelService : Service() {
                     allowHashRedistribution = restoredHashes?.allowWorkerRedistribution == true,
                     vkHashMode = restoredHashes?.mode ?: CsqttConstants.VkAutoHash.MODE_MANUAL,
                     vkAccessToken = restoredHashes?.accessToken?.takeIf { it.isNotBlank() }
-                        ?: source.vkAccessToken.takeIf { source.tokenFromLink }
-                        ?: store.vkAccessToken.first(),
+                        ?: VkTokenRefresher.resolveActiveToken(
+                            applicationContext,
+                            store,
+                            tokenOverride = source.vkAccessToken.takeIf { source.tokenFromLink },
+                            tokenFromLink = source.tokenFromLink,
+                        ),
+                    vkTokenFromLink = source.tokenFromLink,
                     domainRoutingEnabled = store.domainRoutingEnabled.first() ||
                         (!domainWhite && store.templateDomainsEnabled.first()) ||
                         domainList.isNotBlank() ||
@@ -559,7 +565,12 @@ class TunnelService : Service() {
     ): ResolvedVkHashes? {
         return when (val mode = forcedMode ?: store.vkHashMode.first()) {
             CsqttConstants.VkAutoHash.MODE_AUTO_API -> {
-                val token = accessTokenOverride ?: store.vkAccessToken.first()
+                val token = VkTokenRefresher.resolveActiveToken(
+                    context = applicationContext,
+                    store = store,
+                    tokenOverride = accessTokenOverride,
+                    tokenFromLink = tokenFromLink,
+                )
                 val result = VkAutoCallsManager.startAutoCalls(
                     applicationContext,
                     token,
@@ -571,12 +582,17 @@ class TunnelService : Service() {
                     result.hashes,
                     result.needsWorkerRedistribution,
                     mode,
-                    token,
+                    result.effectiveToken.ifBlank { token },
                 )
             }
 
             CsqttConstants.VkAutoHash.MODE_AUTO_JS -> {
-                val token = accessTokenOverride ?: store.vkAccessToken.first()
+                val token = VkTokenRefresher.resolveActiveToken(
+                    context = applicationContext,
+                    store = store,
+                    tokenOverride = accessTokenOverride,
+                    tokenFromLink = tokenFromLink,
+                )
                 if (token.isBlank()) return null
                 ResolvedVkHashes(
                     "",
@@ -587,7 +603,12 @@ class TunnelService : Service() {
             }
 
             else -> {
-                val token = accessTokenOverride ?: store.vkAccessToken.first()
+                val token = VkTokenRefresher.resolveActiveToken(
+                    context = applicationContext,
+                    store = store,
+                    tokenOverride = accessTokenOverride,
+                    tokenFromLink = tokenFromLink,
+                )
                 ResolvedVkHashes(fallbackHashes, false, mode, token)
             }
         }
@@ -636,7 +657,12 @@ class TunnelService : Service() {
                     else -> ResolvedVkHashes(
                         source.hashes,
                         false,
-                        accessToken = source.vkAccessToken.takeIf { source.tokenFromLink } ?: store.vkAccessToken.first(),
+                        accessToken = VkTokenRefresher.resolveActiveToken(
+                            applicationContext,
+                            store,
+                            tokenOverride = source.vkAccessToken.takeIf { source.tokenFromLink },
+                            tokenFromLink = source.tokenFromLink,
+                        ),
                     )
                 } ?: return@launch
                 if (resolved.value.isBlank() && resolved.mode != CsqttConstants.VkAutoHash.MODE_AUTO_JS) {
@@ -661,6 +687,7 @@ class TunnelService : Service() {
                     allowHashRedistribution = resolved.allowWorkerRedistribution,
                     vkHashMode = resolved.mode,
                     vkAccessToken = resolved.accessToken,
+                    vkTokenFromLink = source.tokenFromLink,
                 )
                 launch(Dispatchers.Main) {
                     TunnelManager.start(applicationContext, next, isSwitching = true)

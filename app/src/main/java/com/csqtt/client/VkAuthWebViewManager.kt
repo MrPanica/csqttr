@@ -23,6 +23,7 @@ internal data class VkAuthPayload(
     val token: String,
     val userId: String,
     val expiresIn: Long,
+    val cookies: String = "",
 )
 
 internal enum class VkAuthPhase { LOGIN, TOKEN }
@@ -31,6 +32,14 @@ internal object VkAuthWebViewManager {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     fun acquire(context: Context): WebView = createWebView(context)
+
+    fun collectVkAuthCookies(): String {
+        val cookieManager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return ""
+        val chunks = VK_AUTH_COOKIE_ORIGINS.mapNotNull { domain ->
+            runCatching { cookieManager.getCookie(domain) }.getOrNull()?.takeIf { it.isNotBlank() }
+        }
+        return if (chunks.isEmpty()) "" else mergeVkCookieStrings(*chunks.toTypedArray())
+    }
 
     fun clearVkSessionCookies() {
         mainHandler.post {
@@ -318,21 +327,7 @@ internal class VkAuthSession(
         view.loadDataWithBaseURL(null, TOKEN_WAITING_HTML, "text/html", "UTF-8", null)
 
         val context = view.context.applicationContext
-        val cookieManager = CookieManager.getInstance()
-        val cookies = StringBuilder()
-        val domains = listOf(
-            "https://vk.com/", "https://vk.ru/", "https://id.vk.ru/", "https://id.vk.com/",
-            "https://login.vk.com/", "https://login.vk.ru/", "https://m.vk.com/", "https://m.vk.ru/"
-        )
-        domains.forEach { domain ->
-            val domainCookies = runCatching { cookieManager.getCookie(domain) }.getOrNull()
-            if (!domainCookies.isNullOrBlank()) {
-                if (cookies.isNotEmpty()) cookies.append("; ")
-                cookies.append(domainCookies)
-            }
-        }
-        
-        val cookieString = cookies.toString()
+        val cookieString = VkAuthWebViewManager.collectVkAuthCookies()
         val userAgent = view.settings.userAgentString ?: "Mozilla/5.0 (Linux; Android 13; Mobile)"
 
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
@@ -349,7 +344,8 @@ internal class VkAuthSession(
                         finished = true
                         mainHandler.removeCallbacksAndMessages(null)
                         runCatching { CookieManager.getInstance().flush() }
-                        onToken(payload)
+                        val freshCookies = payload.cookies.ifBlank { cookieString }
+                        onToken(payload.copy(cookies = freshCookies))
                     },
                     onFailure = {
                         repeatAuthorization()
@@ -447,7 +443,15 @@ internal class VkAuthSession(
         finished = true
         mainHandler.removeCallbacksAndMessages(null)
         runCatching { CookieManager.getInstance().flush() }
-        onToken(VkAuthPayload(token = token, userId = params["user_id"].orEmpty(), expiresIn = expiresIn))
+        val cookies = VkAuthWebViewManager.collectVkAuthCookies()
+        onToken(
+            VkAuthPayload(
+                token = token,
+                userId = params["user_id"].orEmpty(),
+                expiresIn = expiresIn,
+                cookies = cookies,
+            )
+        )
     }
 
     private fun handleSilentPayload(fragment: String) {

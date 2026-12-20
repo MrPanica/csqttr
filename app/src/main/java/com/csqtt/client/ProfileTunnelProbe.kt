@@ -63,7 +63,12 @@ internal object ProfileTunnelProbe {
         val manualFromLink = source.hashesFromLink && !source.tokenFromLink
         val jsMode = !manualFromLink && (configuredMode == CsqttConstants.VkAutoHash.MODE_AUTO_JS || authMode == CsqttConstants.VkAuth.MODE_AUTO_JS)
         val autoApi = !manualFromLink && !jsMode && (source.tokenFromLink || configuredMode == CsqttConstants.VkAutoHash.MODE_AUTO_API)
-        val token = if (source.tokenFromLink) source.vkAccessToken else store.vkAccessToken.first()
+        var token = VkTokenRefresher.resolveActiveToken(
+            context = context,
+            store = store,
+            tokenOverride = source.vkAccessToken.takeIf { source.tokenFromLink },
+            tokenFromLink = source.tokenFromLink,
+        )
         var createdCall: VkApi.StartedCall? = null
         var process: Process? = null
         var reader: Job? = null
@@ -73,7 +78,20 @@ internal object ProfileTunnelProbe {
             if (autoApi) {
                 if (token.isBlank()) return@coroutineScope ProfilePingResult.Failure("Войдите в VK")
                 // This call belongs only to the probe, never to VkAutoCallsManager's active VPN calls.
-                val result = VkApi.startCall(token)
+                var result = VkApi.startCall(token)
+                if (result is VkApiResult.ApiError && VkApi.isTokenInvalid(result) && !source.tokenFromLink) {
+                    when (val outcome = VkTokenRefresher.tryRefresh(context, store, failedToken = token)) {
+                        is VkTokenRefreshOutcome.Refreshed -> {
+                            token = outcome.token
+                            result = VkApi.startCall(token)
+                        }
+                        is VkTokenRefreshOutcome.SessionExpired -> {
+                            runCatching { store.clearVkAccessToken() }
+                            return@coroutineScope ProfilePingResult.Failure("Сессия VK истекла · войдите снова")
+                        }
+                        is VkTokenRefreshOutcome.TransientFailure -> Unit
+                    }
+                }
                 if (result !is VkApiResult.Ok) return@coroutineScope ProfilePingResult.Failure("Ошибка авторизации VK API")
                 createdCall = result.value
                 hashes = result.value.hash
@@ -157,7 +175,7 @@ internal object ProfileTunnelProbe {
                 }
                 reader?.cancelAndJoin()
                 transport?.close()
-                createdCall?.let { VkApi.forceFinishCall(token, it.callId) }
+                createdCall?.let { VkApi.forceFinishCall(token, it) }
             }
         }
     }

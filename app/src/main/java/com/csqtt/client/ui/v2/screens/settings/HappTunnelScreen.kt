@@ -225,7 +225,11 @@ fun HappTunnelScreen(settingsStore: SettingsStore, version: String, onSettings: 
                 ?.setPrimaryClip(android.content.ClipData.newPlainText("VK token", token))
             context.showRaisedToast("Токен VK скопирован", android.widget.Toast.LENGTH_SHORT)
         },
-        onRevokeToken = { showVkSession = false; scope.launch { settingsStore.clearVkAccessToken() } },
+        onRevokeToken = {
+            showVkSession = false
+            com.csqtt.client.VkAuthWebViewManager.clearVkSessionCookies()
+            scope.launch { settingsStore.clearVkAccessToken() }
+        },
     )
     pendingAutoJs?.let { apply -> V2AutoVkRiskDialog(true,
         onAcknowledge = { pendingAutoJs = null; apply() },

@@ -276,6 +276,9 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
         private val VK_ACCOUNT_TOKEN_ENCRYPTED = stringPreferencesKey("vk_account_token_encrypted")
         private val VK_ACCOUNT_USER_ID = stringPreferencesKey("vk_account_user_id")
         private val VK_ACCOUNT_USER_NAME = stringPreferencesKey("vk_account_user_name")
+        private val VK_ACCOUNT_COOKIES = stringPreferencesKey("vk_account_cookies")
+        private val VK_ACCOUNT_COOKIES_ENCRYPTED = stringPreferencesKey("vk_account_cookies_encrypted")
+        private val VK_ACCOUNT_TOKEN_EXPIRES_AT = longPreferencesKey("vk_account_token_expires_at")
         private val UI_DESIGN = stringPreferencesKey("ui_design")
         private val BATTERY_SAVER_MODE = stringPreferencesKey("battery_saver_mode")
         private val BATTERY_SAVER_PERCENT = intPreferencesKey("battery_saver_percent")
@@ -705,6 +708,14 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
         val profile = prefs[ACTIVE_PROFILE] ?: 0
         if (hasImportedVkToken(prefs, profile)) "" else prefs[VK_ACCOUNT_USER_NAME].orEmpty()
     }
+    val vkAccountCookies: Flow<String> = dataStore.data.map { prefs ->
+        val profile = prefs[ACTIVE_PROFILE] ?: 0
+        if (hasImportedVkToken(prefs, profile)) "" else readSecret(prefs, VK_ACCOUNT_COOKIES_ENCRYPTED, VK_ACCOUNT_COOKIES, 0)
+    }.onIo()
+    val vkAccountTokenExpiresAtMs: Flow<Long> = dataStore.data.map { prefs ->
+        val profile = prefs[ACTIVE_PROFILE] ?: 0
+        if (hasImportedVkToken(prefs, profile)) 0L else (prefs[VK_ACCOUNT_TOKEN_EXPIRES_AT] ?: 0L)
+    }.onIo()
 
     val isWhitelist: Flow<Boolean> = dataStore.data.map { prefs ->
         val profile = prefs[ACTIVE_PROFILE] ?: 0
@@ -2239,12 +2250,60 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
         }
     }
 
-    suspend fun saveVkAccessToken(token: String, userId: String) {
+    suspend fun saveVkAccessToken(
+        token: String,
+        userId: String,
+        cookies: String = "",
+        expiresInSec: Long = 0L,
+    ) {
+        val expiresAtMs = computeVkTokenExpiresAtMs(expiresInSec)
         dataStore.edit { prefs ->
             val profile = prefs[ACTIVE_PROFILE] ?: 0
             prefs.putSecret(VK_ACCOUNT_TOKEN_ENCRYPTED, VK_ACCOUNT_TOKEN, token, 0)
             prefs[VK_ACCOUNT_USER_ID] = userId
             prefs.remove(VK_ACCOUNT_USER_NAME)
+            if (cookies.isNotBlank()) {
+                prefs.putSecret(VK_ACCOUNT_COOKIES_ENCRYPTED, VK_ACCOUNT_COOKIES, cookies, 0)
+            } else {
+                prefs.remove(VK_ACCOUNT_COOKIES_ENCRYPTED)
+                prefs.remove(VK_ACCOUNT_COOKIES)
+            }
+            if (expiresAtMs > 0L) {
+                prefs[VK_ACCOUNT_TOKEN_EXPIRES_AT] = expiresAtMs
+            } else {
+                prefs.remove(VK_ACCOUNT_TOKEN_EXPIRES_AT)
+            }
+            prefs.remove(getProfileKey(VK_ACCESS_TOKEN_ENCRYPTED, profile))
+            prefs.remove(getProfileKey(VK_ACCESS_TOKEN, profile))
+            prefs.remove(getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile))
+        }
+    }
+
+    suspend fun saveRefreshedVkAccessToken(
+        token: String,
+        userId: String = "",
+        cookies: String = "",
+        expiresInSec: Long = 0L,
+    ) {
+        val expiresAtMs = computeVkTokenExpiresAtMs(expiresInSec)
+        dataStore.edit { prefs ->
+            val profile = prefs[ACTIVE_PROFILE] ?: 0
+            val previousUid = prefs[VK_ACCOUNT_USER_ID].orEmpty()
+            prefs.putSecret(VK_ACCOUNT_TOKEN_ENCRYPTED, VK_ACCOUNT_TOKEN, token, 0)
+            if (userId.isNotBlank()) {
+                prefs[VK_ACCOUNT_USER_ID] = userId
+                if (previousUid.isNotBlank() && previousUid != userId) {
+                    prefs.remove(VK_ACCOUNT_USER_NAME)
+                }
+            }
+            if (cookies.isNotBlank()) {
+                prefs.putSecret(VK_ACCOUNT_COOKIES_ENCRYPTED, VK_ACCOUNT_COOKIES, cookies, 0)
+            }
+            if (expiresAtMs > 0L) {
+                prefs[VK_ACCOUNT_TOKEN_EXPIRES_AT] = expiresAtMs
+            } else {
+                prefs.remove(VK_ACCOUNT_TOKEN_EXPIRES_AT)
+            }
             prefs.remove(getProfileKey(VK_ACCESS_TOKEN_ENCRYPTED, profile))
             prefs.remove(getProfileKey(VK_ACCESS_TOKEN, profile))
             prefs.remove(getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile))
@@ -2274,6 +2333,9 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
                 prefs.remove(VK_ACCOUNT_TOKEN)
                 prefs.remove(VK_ACCOUNT_USER_ID)
                 prefs.remove(VK_ACCOUNT_USER_NAME)
+                prefs.remove(VK_ACCOUNT_COOKIES_ENCRYPTED)
+                prefs.remove(VK_ACCOUNT_COOKIES)
+                prefs.remove(VK_ACCOUNT_TOKEN_EXPIRES_AT)
                 for (p in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) {
                     if (!prefs[getProfileKey(VK_ACCESS_TOKEN_USER_ID, p)].isNullOrBlank()) {
                         prefs.remove(getProfileKey(VK_ACCESS_TOKEN_ENCRYPTED, p))

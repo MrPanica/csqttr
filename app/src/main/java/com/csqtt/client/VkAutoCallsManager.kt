@@ -19,12 +19,18 @@ object VkAutoCallsManager {
         val hashes: String,
         val requestedCalls: Int,
         val createdCalls: Int,
+        val effectiveToken: String = "",
     ) {
         val needsWorkerRedistribution: Boolean
             get() = createdCalls < requestedCalls
     }
 
-    private data class ActiveCall(val callId: String, val hashKey: String)
+    private data class ActiveCall(
+        val callId: String,
+        val hashKey: String,
+        val okApiUrl: String = "",
+        val okSessionKey: String = "",
+    )
     private data class PendingLog(val key: String, val message: String, val priority: Int, val isError: Boolean)
 
     private val activeCalls = CopyOnWriteArrayList<ActiveCall>()
@@ -55,34 +61,93 @@ object VkAutoCallsManager {
         workers: Int,
         clearStoredTokenOnInvalid: Boolean = true,
     ): StartResult? {
-        if (token.isBlank()) return null
+        val initialToken = token.trim().ifBlank {
+            if (clearStoredTokenOnInvalid) {
+                VkTokenRefresher.resolveActiveToken(context, SettingsStore(context))
+            } else {
+                ""
+            }
+        }
+        if (initialToken.isBlank()) return null
 
         synchronized(pendingLogsLock) { pendingLogs.clear() }
         activeCalls.clear()
 
         val count = callCountForWorkers(workers)
-        val hashes = ArrayList<String>(count)
-
         val requestDelayMs = requestDelayForCallCount(count)
         val requestPacer = VkRequestPacer(
             requestDelayMs,
             SystemClock::elapsedRealtime,
             { waitMs -> delay(waitMs) },
         )
-        var completedSlots = 0
-        while (completedSlots < count) {
-            val result = runVkCallAttempts {
-                requestPacer.awaitRequestSlot()
-                withContext(Dispatchers.IO) { VkApi.startCall(token) }
+        var currentToken = initialToken
+
+        val outcome = executeAutoCallLoop(
+            initialToken = initialToken,
+            count = count,
+            canRefreshToken = clearStoredTokenOnInvalid,
+            startCall = { tok, preferOk ->
+                runVkCallAttempts {
+                    requestPacer.awaitRequestSlot()
+                    withContext(Dispatchers.IO) { VkApi.startCall(tok, preferOkCdn = preferOk) }
+                }
+            },
+            refreshToken = { failed ->
+                VkTokenRefresher.tryRefresh(context, SettingsStore(context), failedToken = failed)
+            },
+            clearStoredToken = {
+                runCatching { SettingsStore(context).clearVkAccessToken() }
+            },
+            onCallCreated = { tok, call ->
+                currentToken = tok
+                activeToken = tok
+                activeCalls.add(
+                    ActiveCall(
+                        callId = call.callId,
+                        hashKey = sha256Hex(call.hash),
+                        okApiUrl = call.okApiUrl,
+                        okSessionKey = call.okSessionKey,
+                    )
+                )
+            },
+            onLog = ::log,
+        )
+        if (outcome == null) {
+            val remainingCalls = ArrayList(activeCalls).also { activeCalls.clear() }
+            if (remainingCalls.isNotEmpty()) {
+                finishCalls(remainingCalls, currentToken, logResults = false)
             }
-            completedSlots++
-            when (result) {
-                is VkApiResult.Ok<*> -> {
-                    activeToken = token
-                    val call = result.value as VkApi.StartedCall
-                    activeCalls.add(ActiveCall(callId = call.callId, hashKey = sha256Hex(call.hash)))
+            activeToken = null
+            return null
+        }
+        return outcome
+    }
+
+    internal suspend fun executeAutoCallLoop(
+        initialToken: String,
+        count: Int,
+        canRefreshToken: Boolean,
+        startCall: suspend (token: String, preferOkCdn: Boolean) -> VkApiResult<VkApi.StartedCall>,
+        refreshToken: suspend (failedToken: String) -> VkTokenRefreshOutcome,
+        clearStoredToken: suspend () -> Unit,
+        onCallCreated: (token: String, call: VkApi.StartedCall) -> Unit,
+        onLog: (key: String, message: String, priority: Int, isError: Boolean) -> Unit,
+    ): StartResult? {
+        var currentToken = initialToken
+        var preferOkCdn = false
+        var refreshAttempted = false
+        val hashes = ArrayList<String>(count)
+        var completedSlots = 0
+
+        while (completedSlots < count) {
+            when (val result = startCall(currentToken, preferOkCdn)) {
+                is VkApiResult.Ok -> {
+                    completedSlots++
+                    val call = result.value
+                    if (call.okSessionKey.isNotBlank()) preferOkCdn = true
+                    onCallCreated(currentToken, call)
                     hashes.add(call.hash)
-                    log(
+                    onLog(
                         "vk_call_created_progress",
                         "[OK] Звонок VK создан ✓",
                         16,
@@ -91,19 +156,62 @@ object VkAutoCallsManager {
                 }
 
                 is VkApiResult.ApiError -> {
-                    log(
-                        "vk_auto_call_error",
-                        "[ERR] Звонок VK не создан · код=${result.code} ${result.message}",
-                        90,
-                        true,
-                    )
                     if (VkApi.isTokenInvalid(result)) {
-                        if (clearStoredTokenOnInvalid) {
-                            runCatching { SettingsStore(context).clearVkAccessToken() }
+                        if (canRefreshToken && !refreshAttempted) {
+                            refreshAttempted = true
+                            onLog(
+                                "vk_token_refreshing",
+                                "[VK] Обновление токена VK через сохранённую сессию...",
+                                35,
+                                false,
+                            )
+                            when (val refreshOutcome = refreshToken(currentToken)) {
+                                is VkTokenRefreshOutcome.Refreshed -> {
+                                    currentToken = refreshOutcome.token
+                                    onLog(
+                                        "vk_token_refreshed",
+                                        "[VK] Токен VK автоматически обновлён ✓",
+                                        35,
+                                        false,
+                                    )
+                                    continue
+                                }
+
+                                is VkTokenRefreshOutcome.TransientFailure -> {
+                                    onLog(
+                                        "vk_token_refresh_transient",
+                                        "[ERR] Не удалось обновить токен VK: ${refreshOutcome.reason}",
+                                        95,
+                                        true,
+                                    )
+                                    return null
+                                }
+
+                                is VkTokenRefreshOutcome.SessionExpired -> {
+                                    clearStoredToken()
+                                    onLog(
+                                        "vk_token_invalidated",
+                                        "[ERR] Сессия VK истекла · войдите снова",
+                                        95,
+                                        true,
+                                    )
+                                    return null
+                                }
+                            }
                         }
-                        log(
+
+                        if (canRefreshToken) {
+                            clearStoredToken()
+                        }
+                        onLog(
+                            "vk_auto_call_error",
+                            "[ERR] Звонок VK не создан · код=${result.code} ${result.message}",
+                            90,
+                            true,
+                        )
+                        onLog(
                             "vk_token_invalidated",
-                            if (clearStoredTokenOnInvalid) {
+                            if (canRefreshToken) {
                                 "[ERR] Токен VK недействителен · войдите снова"
                             } else {
                                 "[ERR] Токен VK из ссылки недействителен"
@@ -111,14 +219,20 @@ object VkAutoCallsManager {
                             95,
                             true,
                         )
-                        finishCalls(ArrayList(activeCalls).also { activeCalls.clear() }, token, logResults = false)
-                        activeToken = null
                         return null
                     }
+                    completedSlots++
+                    onLog(
+                        "vk_auto_call_error",
+                        "[ERR] Звонок VK не создан · код=${result.code} ${result.message}",
+                        90,
+                        true,
+                    )
                 }
 
                 is VkApiResult.Failed -> {
-                    log(
+                    completedSlots++
+                    onLog(
                         "vk_auto_call_error",
                         "[ERR] Звонок VK не создан · ${result.reason}",
                         90,
@@ -129,7 +243,7 @@ object VkAutoCallsManager {
         }
 
         if (hashes.isNotEmpty() && hashes.size < count) {
-            log(
+            onLog(
                 "vk_auto_call_partial",
                 "[OK] Звонки VK ${hashes.size}/$count · потоки распределены",
                 45,
@@ -144,6 +258,7 @@ object VkAutoCallsManager {
                 hashes = hashes.joinToString(","),
                 requestedCalls = count,
                 createdCalls = hashes.size,
+                effectiveToken = currentToken,
             )
         }
     }
@@ -178,7 +293,7 @@ object VkAutoCallsManager {
         val results = coroutineScope {
             val deferredResults = calls.mapIndexed { index, call ->
                 async(Dispatchers.IO) {
-                    index to VkApi.forceFinishCall(token, call.callId)
+                    index to VkApi.forceFinishCall(token, call.callId, call.okApiUrl, call.okSessionKey)
                 }
             }
             deferredResults.awaitAll()

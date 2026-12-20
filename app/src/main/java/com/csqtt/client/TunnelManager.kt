@@ -1682,7 +1682,89 @@ object TunnelManager {
         }
     }
 
+    @Volatile
+    private var lastRecoveredVkToken: String? = null
+
     private fun handleCriticalError(message: String, identity: ProcessIdentity) {
+        val params = currentParams
+        val appContext = activeContext()?.applicationContext
+        if (
+            appContext != null &&
+            params != null &&
+            params.vkAccessToken.isNotBlank() &&
+            !params.vkTokenFromLink &&
+            isVkTokenErrorMessage(message) &&
+            lastRecoveredVkToken != params.vkAccessToken
+        ) {
+            lastRecoveredVkToken = params.vkAccessToken
+            activeScope.launch {
+                val store = activeSettingsStore ?: SettingsStore(appContext).also {
+                    activeSettingsStore = it
+                }
+                when (val outcome = VkTokenRefresher.tryRefresh(appContext, store, failedToken = params.vkAccessToken)) {
+                    is VkTokenRefreshOutcome.Refreshed -> {
+                        val refreshedParams = try {
+                            params.copy(vkAccessToken = outcome.token).withNewSession(appContext)
+                        } catch (c: kotlin.coroutines.cancellation.CancellationException) {
+                            throw c
+                        } catch (_: Exception) {
+                            null
+                        }
+                        startStopMutex.withLock {
+                            if (!isCurrent(identity) || currentParams != params) return@withLock
+                            if (refreshedParams == null) {
+                                updateProcessLog(identity, "circuit_breaker", "[СТОП] $message", -1, true)
+                                stopLocked(identity)
+                                return@withLock
+                            }
+                            val epoch = lifecycleState.requestRestart() ?: run {
+                                stopLocked(identity)
+                                return@withLock
+                            }
+                            restartJob?.cancel()
+                            restartJob = null
+                            vpnReady.value = false
+                            updateProcessLog(
+                                identity,
+                                "vk_token_refreshed",
+                                "[VK] Токен автоматически обновлён через сессию · переподключение ✓",
+                                30,
+                                false,
+                                LogLevel.OK,
+                            )
+                            terminateProcessLocked(identity)
+                            currentParams = refreshedParams
+                            startProcessLocked(appContext, refreshedParams, epoch)
+                        }
+                    }
+
+                    is VkTokenRefreshOutcome.SessionExpired -> {
+                        runCatching { store.clearVkAccessToken() }
+                        updateProcessLog(
+                            identity,
+                            "circuit_breaker",
+                            "[СТОП] ${outcome.reason}. Войдите в VK заново.",
+                            -1,
+                            true,
+                        )
+                        startStopMutex.withLock {
+                            if (!isCurrent(identity)) return@withLock
+                            stopLocked(identity)
+                        }
+                    }
+
+                    is VkTokenRefreshOutcome.TransientFailure -> {
+                        updateProcessLog(identity, "circuit_breaker", "[СТОП] $message", -1, true)
+                        startStopMutex.withLock {
+                            if (!isCurrent(identity)) return@withLock
+                            stopLocked(identity)
+                        }
+                    }
+                }
+            }
+            return
+        }
+
         updateProcessLog(identity, "circuit_breaker", "[СТОП] $message", -1, true)
         activeScope.launch {
             startStopMutex.withLock {
@@ -1698,9 +1780,17 @@ object TunnelManager {
         }
         val proposed = if (generationId == Long.MAX_VALUE) Long.MAX_VALUE else generationId + 1
         val nextGen = store.reserveConnectionGeneration(proposed = proposed)
+        val resolvedToken = VkTokenRefresher.resolveActiveToken(
+            context = context,
+            store = store,
+            tokenOverride = vkAccessToken.takeIf { vkTokenFromLink },
+            tokenFromLink = vkTokenFromLink,
+            fallbackToken = vkAccessToken,
+        ).ifBlank { vkAccessToken }
         return copy(
             generationId = nextGen,
             sessionSalt = newTunnelSessionId(),
+            vkAccessToken = resolvedToken,
         )
     }
 
@@ -1848,6 +1938,7 @@ object TunnelManager {
         currentParams = null
         activeSettingsStore = null
         lastAppliedDns = null
+        lastRecoveredVkToken = null
         ManlCaptchaWebViewManager.cancelCaptcha()
     }
 
@@ -2155,6 +2246,7 @@ data class TunnelParams(
     val allowHashRedistribution: Boolean = false,
     val vkHashMode: String = CsqttConstants.VkAutoHash.MODE_MANUAL,
     val vkAccessToken: String = "",
+    val vkTokenFromLink: Boolean = false,
     val customTurnIps: String = "",
     val domainRoutingEnabled: Boolean = false,
     val domainIsWhitelist: Boolean = false,
@@ -2165,3 +2257,11 @@ data class TunnelParams(
     val ipIsWhitelist: Boolean = false,
     val directIps: String = "",
 )
+
+internal fun isVkTokenErrorMessage(message: String): Boolean {
+    val lower = message.lowercase()
+    return lower.contains("токен vk устарел") ||
+        lower.contains("api 5:") ||
+        lower.contains("api 28:") ||
+        lower.contains("user authorization failed")
+}

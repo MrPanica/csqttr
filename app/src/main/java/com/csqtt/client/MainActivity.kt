@@ -219,7 +219,12 @@ class MainActivity : ComponentActivity() {
                 val onToken: (VkAuthPayload) -> Unit = { payload ->
                         showVkAuthDialog = false
                         authScope.launch {
-                            appSettingsStore.saveVkAccessToken(payload.token, payload.userId)
+                            appSettingsStore.saveVkAccessToken(
+                                token = payload.token,
+                                userId = payload.userId,
+                                cookies = payload.cookies,
+                                expiresInSec = payload.expiresIn,
+                            )
                             authContext.showRaisedToast(if (payload.expiresIn > 0) "Токен VK сохранён (временный)" else "Токен VK сохранён", Toast.LENGTH_SHORT)
                         }
                     }
