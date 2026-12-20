@@ -29,14 +29,18 @@ jobs:
 
       - name: Resolve Gradle plugins
         run: |
-          for attempt in 1 2 3; do
-            if bash gradlew --no-daemon :app:help; then
+          for attempt in 1 2 3 4 5; do
+            extra=""
+            if [ "$attempt" -gt 1 ]; then
+              extra="--refresh-dependencies"
+            fi
+            if bash gradlew --no-daemon $extra :app:help; then
               exit 0
             fi
-            if [ "$attempt" -eq 3 ]; then
+            if [ "$attempt" -eq 5 ]; then
               exit 1
             fi
-            sleep 10
+            sleep 15
           done
 
       - name: Configure Android SDK & NDK
